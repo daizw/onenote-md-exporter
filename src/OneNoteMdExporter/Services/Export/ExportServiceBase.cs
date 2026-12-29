@@ -166,7 +166,20 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     Log.Debug($"Actually using temporary page ${page.OverrideOneNoteId}");
 
                 // Request OneNote to export the page into a DocX file
-                OneNoteApp.Instance.Publish(page.OverrideOneNoteId ?? page.OneNoteId, Path.GetFullPath(docxFileTmpFile), PublishFormat.pfWord);
+                try
+                {
+                    OneNoteApp.Instance.Publish(page.OverrideOneNoteId ?? page.OneNoteId, Path.GetFullPath(docxFileTmpFile), PublishFormat.pfWord);
+                }
+                catch (COMException ex) when (page.OverrideOneNoteId == null && (ex.ErrorCode == unchecked((int)0x80042031) || ex.Message.Contains("0x80042031")))
+                {
+                    // Sensitivity-labeled shared notebooks reject direct pfWord publish (hrPublishFormatUnsupportedForLabels);
+                    // clone into the unlabeled scratch notebook and publish from there.
+                    Log.Debug($"{page.OneNoteId}: direct docx publish hit 0x80042031; retrying via temporary scratch clone");
+                    page.OverrideOneNoteId = TemporaryNotebook.ClonePage(xmlPageContent);
+                    if (File.Exists(docxFileTmpFile))
+                        File.Delete(docxFileTmpFile);
+                    OneNoteApp.Instance.Publish(page.OverrideOneNoteId, Path.GetFullPath(docxFileTmpFile), PublishFormat.pfWord);
+                }
 
                 Log.Debug($"{page.OneNoteId}: success");
 

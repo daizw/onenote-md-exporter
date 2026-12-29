@@ -46,10 +46,13 @@ namespace alxnbl.OneNoteMdExporter.Models
 
         public string GetPath(int pageTitleMaxLength)
         {
+            var segment = Title.RemoveInvalidFileNameChars().TrimEnd().Left(pageTitleMaxLength).TrimEnd(' ', '.');
+            if (string.IsNullOrEmpty(segment))
+                segment = "_";
             if (Parent == null)
-                return Title.RemoveInvalidFileNameChars().Left(pageTitleMaxLength);
+                return segment;
             else
-                return Path.Combine(Parent.GetPath(pageTitleMaxLength), Title.RemoveInvalidFileNameChars().Left(pageTitleMaxLength));
+                return Path.Combine(Parent.GetPath(pageTitleMaxLength), segment);
         }
 
         public string GetAbsolutePath(int pageTitleMaxLength) => string.Concat("\\", GetPath(pageTitleMaxLength));

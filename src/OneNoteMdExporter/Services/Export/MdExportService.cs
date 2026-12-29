@@ -36,7 +36,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 if (AppSettings.ProcessingOfPageHierarchy == PageHierarchyEnum.HierarchyAsFolderTree)
                 {
                     if (page.ParentPage != null)
-                        return Path.Combine(Path.ChangeExtension(GetPageMdFilePath(page.ParentPage), null), page.TitleWithNoInvalidChars(AppSettings.MdMaxFileLength) + ".md");
+                        return Path.Combine(Path.ChangeExtension(GetPageMdFilePath(page.ParentPage), null).TrimEnd(' ', '.'), page.TitleWithNoInvalidChars(AppSettings.MdMaxFileLength) + ".md");
                     else
                         return defaultPath;
                 }
