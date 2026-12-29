@@ -19,7 +19,10 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// <summary>Path (relative to the notebook export folder) of the generated .md file.</summary>
         public string OutputPath { get; set; }
 
-        /// <summary>"ok" if the page exported successfully, "error" if it failed (so it is retried next run).</summary>
+        /// <summary>Stable OneNote hyperlink page-id GUID cached so incremental runs avoid per-page COM calls.</summary>
+        public string ProgrammaticId { get; set; }
+
+        /// <summary>"ok" if exported cleanly, "incomplete_media" if media was missing/unsynced, "error" if export failed.</summary>
         public string Status { get; set; }
 
         /// <summary>UTC timestamp of the last export attempt for this page.</summary>
@@ -53,6 +56,13 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
         [JsonIgnore]
         private string _path;
+
+        public const string StatusOk = "ok";
+        public const string StatusIncompleteMedia = "incomplete_media";
+        public const string StatusError = "error";
+
+        public static string NormalizeRelativePath(string path)
+            => string.IsNullOrEmpty(path) ? string.Empty : path.Replace('/', '\\').TrimStart('\\');
 
         private static readonly JsonSerializerOptions _jsonOptions = new()
         {
@@ -108,22 +118,37 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             return new IncrementalManifest { NotebookId = notebookId, _path = path };
         }
 
+        public bool TryGetEntry(string oneNotePageId, out ManifestPageEntry entry)
+        {
+            if (!string.IsNullOrEmpty(oneNotePageId) && Pages.TryGetValue(oneNotePageId, out entry))
+                return true;
+
+            entry = null;
+            return false;
+        }
+
         /// <summary>
-        /// True when the page exists in the manifest, was last exported successfully, and its
-        /// OneNote last-modified timestamp is unchanged since then, AND the previously generated
-        /// output file still exists on disk. Any of those failing => the page must be re-exported.
+        /// True when the page exists in the manifest with clean "ok" status, its OneNote UTC
+        /// last-modified timestamp is unchanged (±1s), its expected relative output path has not
+        /// shifted (rename/move/re-parent/collision), AND its output file still exists on disk.
         /// </summary>
-        public bool CanSkip(Page page, string currentOutputAbsolutePath)
+        public bool CanSkip(Page page, string currentRelativePath, string currentOutputAbsolutePath)
         {
             if (page?.OneNoteId == null || !Pages.TryGetValue(page.OneNoteId, out var entry))
                 return false;
 
-            if (!string.Equals(entry.Status, "ok", StringComparison.OrdinalIgnoreCase))
-                return false; // last run errored on this page -> retry it
+            if (!string.Equals(entry.Status, StatusOk, StringComparison.OrdinalIgnoreCase))
+                return false; // last run errored or had unsynced media -> retry it
 
             // OneNote timestamps are second-resolution; compare with a small tolerance.
-            if (Math.Abs((entry.OneNoteLastModified - page.LastModificationDate).TotalSeconds) > 1)
+            var recordedUtc = entry.OneNoteLastModified.ToUniversalTime();
+            var currentUtc = page.LastModificationDate.ToUniversalTime();
+            if (Math.Abs((recordedUtc - currentUtc).TotalSeconds) > 1)
                 return false; // page changed in OneNote -> re-export
+
+            // Detect renames, section moves, subpage hierarchy shifts, or duplicate-title disambiguation changes.
+            if (!string.Equals(NormalizeRelativePath(entry.OutputPath), NormalizeRelativePath(currentRelativePath), StringComparison.OrdinalIgnoreCase))
+                return false;
 
             // The recorded output file must still be present, else re-export to regenerate it.
             if (!File.Exists(currentOutputAbsolutePath))
@@ -133,22 +158,40 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         }
 
         /// <summary>
-        /// Record the outcome of a page export. <paramref name="outputRelativePath"/> is stored
-        /// for diagnostics; <paramref name="success"/> drives the skip decision on the next run.
+        /// Record the outcome of a page export. Preserves previous OutputPath/ProgrammaticId on error,
+        /// and returns the previous relative path when a successful export moved/renamed the page so
+        /// the caller can remove the stale file safely.
         /// </summary>
-        public void RecordPage(Page page, string outputRelativePath, bool success)
+        public string RecordPage(Page page, string outputRelativePath, string status)
         {
             if (page?.OneNoteId == null)
-                return;
+                return null;
+
+            Pages.TryGetValue(page.OneNoteId, out var previous);
+            var normalizedNew = NormalizeRelativePath(outputRelativePath);
+            var normalizedOld = NormalizeRelativePath(previous?.OutputPath);
+            var isError = string.Equals(status, StatusError, StringComparison.OrdinalIgnoreCase);
 
             Pages[page.OneNoteId] = new ManifestPageEntry
             {
-                OneNoteLastModified = page.LastModificationDate,
-                OutputPath = outputRelativePath,
-                Status = success ? "ok" : "error",
+                OneNoteLastModified = page.LastModificationDate.ToUniversalTime(),
+                OutputPath = isError && !string.IsNullOrEmpty(previous?.OutputPath) ? previous.OutputPath : outputRelativePath,
+                ProgrammaticId = page.ProgrammaticId ?? previous?.ProgrammaticId,
+                Status = status,
                 LastExportedAt = DateTime.UtcNow
             };
+
+            if (!isError && !string.IsNullOrEmpty(normalizedOld)
+                && !string.Equals(normalizedOld, normalizedNew, StringComparison.OrdinalIgnoreCase))
+            {
+                return previous.OutputPath;
+            }
+
+            return null;
         }
+
+        public string RecordPage(Page page, string outputRelativePath, bool success)
+            => RecordPage(page, outputRelativePath, success ? StatusOk : StatusError);
 
         /// <summary>
         /// Persist the manifest to disk. Called after every page so an interrupted run still
@@ -170,10 +213,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 var tmp = _path + ".tmp";
                 File.WriteAllText(tmp, json);
 
-                // Atomic-ish replace.
-                if (File.Exists(_path))
-                    File.Delete(_path);
-                File.Move(tmp, _path);
+                File.Move(tmp, _path, overwrite: true);
             }
             catch (Exception ex)
             {

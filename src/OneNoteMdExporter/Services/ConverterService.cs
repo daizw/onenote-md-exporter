@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Web;
 using System.Linq;
@@ -14,6 +15,20 @@ namespace alxnbl.OneNoteMdExporter.Services
 {
     public static class ConverterService
     {
+        private const int PandocTimeoutMs = 300_000;
+
+        private static string ResolvePandocPath()
+        {
+            var baseDirPandoc = Path.Combine(AppContext.BaseDirectory, "pandoc", "pandoc.exe");
+            if (File.Exists(baseDirPandoc))
+                return baseDirPandoc;
+
+            var cwdPandoc = Path.Combine("pandoc", "pandoc.exe");
+            if (File.Exists(cwdPandoc))
+                return cwdPandoc;
+
+            return "pandoc.exe";
+        }
 
         /// <summary>
         /// Convert DocX file into MD using PanDoc
@@ -28,9 +43,7 @@ namespace alxnbl.OneNoteMdExporter.Services
                 Directory.Delete(tmpDir, true);
             Directory.CreateDirectory(tmpDir);
 
-            var pandocPath = @"pandoc\pandoc.exe";
-            if (!File.Exists(pandocPath))
-                pandocPath = "pandoc.exe";
+            var pandocPath = ResolvePandocPath();
 
             var mdFilePath = Path.Combine(tmpDir, page.TitleWithNoInvalidChars(AppSettings.MdMaxFileLength) + ".md");
  
@@ -45,9 +58,11 @@ namespace alxnbl.OneNoteMdExporter.Services
                 FileName = pandocPath,
                 Arguments = arguments,
                 UseShellExecute = false,
-                CreateNoWindow = false,
+                CreateNoWindow = true,
                 RedirectStandardOutput = true,
-                RedirectStandardError = true
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
             };
 
             Log.Debug($"{page.Id} : Start Pandoc");
@@ -55,26 +70,36 @@ namespace alxnbl.OneNoteMdExporter.Services
             try
             {
                 using Process exeProcess = Process.Start(startInfo);
+                // Drain both pipes asynchronously BEFORE WaitForExit to prevent OS pipe-buffer deadlock on noisy pages.
+                var stdOutTask = exeProcess.StandardOutput.ReadToEndAsync();
+                var stdErrTask = exeProcess.StandardError.ReadToEndAsync();
+
+                if (!exeProcess.WaitForExit(PandocTimeoutMs))
+                {
+                    try { exeProcess.Kill(entireProcessTree: true); } catch { }
+                    throw new TimeoutException($"Pandoc timed out after {PandocTimeoutMs / 1000}s while converting page '{page.Title}'.");
+                }
                 exeProcess.WaitForExit();
+
+                var pandocOut = stdOutTask.GetAwaiter().GetResult();
+                var pandocError = stdErrTask.GetAwaiter().GetResult();
 
                 if (exeProcess.ExitCode == 0)
                 {
                     Log.Debug($"{page.Id} : Pandoc success");
 
-
-                    if (AppSettings.Debug)
-                        Log.Debug($"Pandoc output: {exeProcess.StandardOutput.ReadToEnd()}");
+                    if (AppSettings.Debug && !string.IsNullOrEmpty(pandocOut))
+                        Log.Debug($"Pandoc output: {pandocOut}");
 
                     File.Delete(inputFilePath);
 
-                    var mdFileContent = File.ReadAllText(mdFilePath);
+                    var mdFileContent = File.ReadAllText(mdFilePath, Encoding.UTF8);
 
                     return mdFileContent;
                 }
                 else
                 {
                     Log.Error($"{page.Id} : Pandoc error");
-                    var pandocError = exeProcess.StandardError.ReadToEnd();
                     Log.Error("Pandoc error output: {0}", pandocError);
 
                     throw new Exception("Error during PanDoc execution");
@@ -89,10 +114,21 @@ namespace alxnbl.OneNoteMdExporter.Services
         /// <summary>
         /// Apply post-conversion to md file
         /// </summary>
-        /// <param name="page">Section page</param>
         /// <param name="mdFileContent"></param>
         public static void PageMdPostConversion(ref string mdFileContent)
         {
+            if (string.IsNullOrEmpty(mdFileContent))
+                return;
+
+            if (AppSettings.PostProcessingRemoveOneNoteHeader)
+            {
+                mdFileContent = RemoveOneNoteHeader(mdFileContent);
+            }
+
+            // Shield fenced code blocks (``` / ~~~) so line-break, quote, and span transforms never corrupt code snippets.
+            var codeBlocks = new List<string>();
+            mdFileContent = ProtectFencedCodeBlocks(mdFileContent, codeBlocks);
+
             if (AppSettings.DeduplicateLinebreaks)
             {
                 mdFileContent = DeduplicateLinebreaks(mdFileContent);
@@ -112,11 +148,6 @@ namespace alxnbl.OneNoteMdExporter.Services
                 mdFileContent = MaxTwoLineBreaksInARow(mdFileContent);
             }
 
-            if (AppSettings.PostProcessingRemoveOneNoteHeader)
-            {
-                mdFileContent = RemoveOneNoteHeader(mdFileContent);
-            }
-
             if (AppSettings.UseHtmlStyling)
                 mdFileContent = UnEscapeStylingSpan(mdFileContent);
 
@@ -124,13 +155,38 @@ namespace alxnbl.OneNoteMdExporter.Services
 
             mdFileContent = InsertMdTodoMarks(mdFileContent);
 
-            // Complex OneNote tables (merged cells / block content in cells) cannot be expressed as
-            // GFM pipe tables, so Pandoc emits them as a raw HTML <table> block. Strict GFM/CommonMark
-            // renderers (GitHub, Obsidian) only treat such a block as HTML when it is set off by blank
-            // lines; otherwise it gets absorbed into an adjacent paragraph and renders as literal markup.
-            // This normalization only guarantees the blank-line separation - it never parses or rewrites
-            // cell content, so it cannot lose colspan/rowspan or nested-content information.
             mdFileContent = NormalizeHtmlTableBlocks(mdFileContent);
+
+            mdFileContent = RestoreFencedCodeBlocks(mdFileContent, codeBlocks);
+        }
+
+        private static string ProtectFencedCodeBlocks(string text, List<string> store)
+        {
+            return Regex.Replace(
+                text,
+                @"^([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?\r?\n\1\2[ \t]*(?=\r?\n|$)",
+                match =>
+                {
+                    var idx = store.Count;
+                    store.Add(match.Value);
+                    return $"\u0000CODEBLOCK_{idx}\u0000";
+                },
+                RegexOptions.Multiline);
+        }
+
+        private static string RestoreFencedCodeBlocks(string text, List<string> store)
+        {
+            if (store.Count == 0)
+                return text;
+
+            return Regex.Replace(
+                text,
+                "\u0000CODEBLOCK_(\\d+)\u0000",
+                match =>
+                {
+                    var idx = int.Parse(match.Groups[1].Value);
+                    return idx >= 0 && idx < store.Count ? store[idx] : match.Value;
+                });
         }
 
         /// <summary>
@@ -165,23 +221,27 @@ namespace alxnbl.OneNoteMdExporter.Services
 
         private static string InsertMdTodoMarks(string mdFileContent)
         {
-            return mdFileContent.Replace("«☐»", "- [ ] ").Replace("«☑»", "- [x] ");
-           
+            // Collapse "- «☐» " (when an indented todo also received a bullet) into a single "- [ ] " list item.
+            mdFileContent = Regex.Replace(mdFileContent, @"(?m)^([ \t]*)-\s+«☐»[ \t]*", "$1- [ ] ");
+            mdFileContent = Regex.Replace(mdFileContent, @"(?m)^([ \t]*)-\s+«☑»[ \t]*", "$1- [x] ");
+            return Regex.Replace(mdFileContent, @"«☐»[ \t]*", "- [ ] ")
+                        .Replace("«☑» ", "- [x] ")
+                        .Replace("«☑»", "- [x] ");
         }
 
         private static string RemoveOneNoteHeader(string pageTxt)
         {
-            var pageTxtModified = Regex.Replace(pageTxt, @"^.+(\n|\r|\r\n){1,2}.+(\n|\r|\r\n){1,2}\d{2}:\d{2}\s+", "");
-
-            return pageTxtModified;
+            // Matches OneNote's 3-line DocX header (Title, Date, Time) across 24h ("14:35"), 12h ("9:05 AM"), and CJK ("上午 9:05") locales.
+            return Regex.Replace(
+                pageTxt,
+                @"^[^\r\n]+(?:\r?\n|\r){1,2}[^\r\n]+(?:\r?\n|\r){1,2}(?:(?:上午|下午|[AaPp]\.?[Mm]\.?)[ \t]*)?\d{1,2}:\d{2}(?:[ \t]*[AaPp]\.?[Mm]\.?)?[ \t]*(?:\r?\n|\r)+",
+                string.Empty);
         }
 
         private static string RemoveUTF8NonBreakingSpace(string pageTxt)
         {
-            // Max 2 consecutive linebreaks
-            var pageTxtModified = Regex.Replace(pageTxt, @"(\xa0|\xc2|\xc2\xa0)", string.Empty);
-
-            return pageTxtModified;
+            // Replace U+00A0 non-breaking space with normal space so adjacent words do not glue together; do NOT strip U+00C2 ('Â').
+            return pageTxt.Replace('\u00A0', ' ');
         }
 
         private static string RemoveHtmlCommentBlocks(string pageTxt)
@@ -250,7 +310,7 @@ namespace alxnbl.OneNoteMdExporter.Services
         private static string UnEscapeStylingSpan(string pageTxt)
         {
             // Unescape the highlighting span tags (after Pandoc conversion)
-            string highlightRegex = @"«span\s+style='(\s*[a-zA-Z0-9\s\.\#;:-]*)'»(.*?)«\/span»";
+            string highlightRegex = @"«span\s+style='([^']*)'»([\s\S]*?)«\/span»";
             var pageTxtModified = Regex.Replace(pageTxt, highlightRegex, delegate (Match match)
             {
                 return $"<span style='{match.Groups[1]}'>{match.Groups[2]}</span>";

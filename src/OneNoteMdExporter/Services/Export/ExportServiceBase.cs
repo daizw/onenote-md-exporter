@@ -5,10 +5,14 @@ using Microsoft.Office.Interop.OneNote;
 using Serilog;
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Xml.Linq;
@@ -35,6 +39,14 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// found across the notebook currently being exported. Reset at the start of each notebook.
         /// </summary>
         protected int BrokenImagesInNotebook { get; set; } = 0;
+
+        protected int MissingAttachmentsInNotebook { get; set; } = 0;
+
+        private bool _notebookRequiresScratchClone = false;
+
+        private int _unsavedManifestUpdates = 0;
+
+        private const int ManifestFlushInterval = 10;
 
         protected static string GetNotebookFolderPath(Notebook notebook)
             => Path.Combine(notebook.ExportFolder, notebook.GetNotebookPath());
@@ -64,11 +76,19 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         {
             // Reset per-notebook diagnostics before starting a new export.
             BrokenImagesInNotebook = 0;
+            MissingAttachmentsInNotebook = 0;
+            _notebookRequiresScratchClone = false;
+            _unsavedManifestUpdates = 0;
+            OneNoteLinkTranslatorService.Reset();
+
+            var exportRoot = !string.IsNullOrWhiteSpace(AppSettings.OutputFolder)
+                ? AppSettings.OutputFolder
+                : Localizer.GetString("ExportFolder");
 
             if (AppSettings.IncrementalExport)
             {
                 // Stable folder (no timestamp) so successive runs converge on the same output.
-                notebook.ExportFolder = @$"{Localizer.GetString("ExportFolder")}\{ExportFormatCode}\{notebook.GetNotebookPath()}";
+                notebook.ExportFolder = Path.Combine(exportRoot, ExportFormatCode, notebook.GetNotebookPath());
 
                 // Do NOT wipe the export folder: incremental relies on previously-exported files
                 // staying in place. Only clear the temp scratch folder.
@@ -78,7 +98,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             }
             else
             {
-                notebook.ExportFolder = @$"{Localizer.GetString("ExportFolder")}\{ExportFormatCode}\{notebook.GetNotebookPath()}-{DateTime.Now:yyyyMMdd HH-mm}";
+                notebook.ExportFolder = Path.Combine(exportRoot, ExportFormatCode, $"{notebook.GetNotebookPath()}-{DateTime.Now:yyyyMMdd HH-mm}");
                 CleanUpFolder(notebook);
                 Manifest = null;
             }
@@ -117,6 +137,78 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         protected static string GetTmpFolder(Node node)
             => Path.Combine(Path.GetTempPath(), node.GetNotebookPath());
 
+        protected string GetPageRelativePathInNotebook(Page page)
+        {
+            try
+            {
+                return Path.GetRelativePath(GetNotebookFolderPath(page.GetNotebook()), GetPageMdFilePath(page));
+            }
+            catch
+            {
+                return GetPageMdFilePath(page);
+            }
+        }
+
+        /// <summary>
+        /// Deterministically disambiguate colliding page file paths in section order during Phase 1,
+        /// BEFORE incremental skip checks or cross-page link registration run.
+        /// </summary>
+        public void EnsureSectionPagesUniqueness(Section section)
+        {
+            var claimedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pages = section.Childs.OfType<Page>().ToList();
+
+            foreach (var p in pages)
+                p.OverridePageFilePath = null;
+
+            foreach (var page in pages)
+            {
+                var defaultPath = Path.GetFullPath(GetPageMdFilePath(page));
+                if (claimedPaths.Add(defaultPath))
+                    continue;
+
+                int suffix = 1;
+                while (true)
+                {
+                    var candidate = $"{Path.ChangeExtension(defaultPath, null)}-{suffix}.md";
+                    if (claimedPaths.Add(candidate))
+                    {
+                        page.OverridePageFilePath = candidate;
+                        break;
+                    }
+                    suffix++;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Register all notebook pages in OneNoteLinkTranslatorService using final Phase-1 paths.
+        /// Reuses ProgrammaticId from IncrementalManifest when available to avoid O(N) COM IPC calls.
+        /// </summary>
+        protected void RegisterPagesForLinkTranslation(IEnumerable<Page> pages)
+        {
+            if (AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.KeepOriginal ||
+                AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.Remove)
+            {
+                return;
+            }
+
+            var translator = new OneNoteLinkTranslatorService();
+            foreach (var page in pages)
+            {
+                if (string.IsNullOrEmpty(page.ProgrammaticId)
+                    && Manifest != null
+                    && Manifest.TryGetEntry(page.OneNoteId, out var cached)
+                    && !string.IsNullOrEmpty(cached.ProgrammaticId))
+                {
+                    page.ProgrammaticId = cached.ProgrammaticId;
+                }
+
+                var relMdPathNoExt = Path.ChangeExtension(GetPageRelativePathInNotebook(page), null);
+                translator.initializePage(page, relMdPathNoExt);
+            }
+        }
+
         /// <summary>
         /// Export a Page and its attachments
         /// </summary>
@@ -124,35 +216,45 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// <param name="retry">True if the execution is caused by a retry after an error on the page</param>
         /// <returns>True if the export finished with success</returns>
         protected bool ExportPage(Page page, bool retry = false)
+            => ExportPage(page, out _, retry);
+
+        protected bool ExportPage(Page page, out bool hadIncompleteMedia, bool retry = false)
         {
+            hadIncompleteMedia = false;
             try
             {
-                OneNoteApp.Instance.GetPageContent(page.OneNoteId, out var xmlPageContentStr, PageInfo.piBinaryDataFileType);
+                page.Attachements.Clear();
+                page.OverrideOneNoteId = null;
 
-                // Alternative : return page content without binaries
-                //oneNoteApp.GetHierarchy(page.OneNoteId, HierarchyScope.hsChildren, out var xmlAttach);
+                OneNoteApp.Instance.GetPageContent(page.OneNoteId, out var xmlPageContentStr, PageInfo.piBinaryDataFileType);
 
                 var xmlPageContent = XDocument.Parse(xmlPageContentStr).Root;
                 var ns = xmlPageContent.Name.Namespace;
-                page.Author = xmlPageContent.Element(ns + "Title")?.Element(ns + "OE")?.Attribute("author")?.Value ?? "unknown";
-                ProcessPageAttachments(ns, page, xmlPageContent);
+                ExtractPageAuthors(xmlPageContent, ns, out var author, out var lastModifiedBy);
+                page.Author = author;
+                page.LastModifiedBy = lastModifiedBy;
 
-                // Suffix page title
-                EnsurePageUniquenessPerSection(page);
+                ProcessPageAttachments(ns, page, xmlPageContent, out bool missingCachedAttachments);
 
                 if (!AppSettings.DisablePageXmlPreProcessing)
                 {
                     // Make various OneNote XML fixes before page export
-                    page.OverrideOneNoteId = PageXmlPreProcessing(xmlPageContent);
+                    var xmlChanged = TransformPageXml(xmlPageContent);
+                    if (xmlChanged || _notebookRequiresScratchClone)
+                        page.OverrideOneNoteId = TemporaryNotebook.ClonePage(xmlPageContent);
+                }
+                else if (_notebookRequiresScratchClone)
+                {
+                    page.OverrideOneNoteId = TemporaryNotebook.ClonePage(xmlPageContent);
                 }
 
-                // Register page and section mappings for link conversion
-                var pagePath = page.GetPageFileAbsolutePath(AppSettings.MdMaxFileLength);
-
-                // Generate programmatic ID for the page (OneNote links replacement feature
                 var oneNoteLinkTranslatorService = new OneNoteLinkTranslatorService();
-                oneNoteLinkTranslatorService.initializePage(page, pagePath);
-
+                if (AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.ConvertToMarkdown ||
+                    AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.ConvertToWikilink)
+                {
+                    var relMdPathNoExt = Path.ChangeExtension(GetPageRelativePathInNotebook(page), null);
+                    oneNoteLinkTranslatorService.initializePage(page, relMdPathNoExt);
+                }
 
                 var docxFileTmpFile = Path.Combine(GetTmpFolder(page), page.Id + ".docx");
 
@@ -168,17 +270,25 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 // Request OneNote to export the page into a DocX file
                 try
                 {
-                    OneNoteApp.Instance.Publish(page.OverrideOneNoteId ?? page.OneNoteId, Path.GetFullPath(docxFileTmpFile), PublishFormat.pfWord);
+                    try
+                    {
+                        OneNoteApp.Instance.Publish(page.OverrideOneNoteId ?? page.OneNoteId, Path.GetFullPath(docxFileTmpFile), PublishFormat.pfWord);
+                    }
+                    catch (COMException ex) when (page.OverrideOneNoteId == null && (ex.ErrorCode == unchecked((int)0x80042031) || ex.Message.Contains("0x80042031")))
+                    {
+                        // Sensitivity-labeled shared notebooks reject direct pfWord publish (hrPublishFormatUnsupportedForLabels);
+                        // remember this per notebook so remaining pages clone directly without wasting a failing RPC each time.
+                        _notebookRequiresScratchClone = true;
+                        Log.Debug($"{page.OneNoteId}: direct docx publish hit 0x80042031; retrying via temporary scratch clone");
+                        page.OverrideOneNoteId = TemporaryNotebook.ClonePage(xmlPageContent);
+                        if (File.Exists(docxFileTmpFile))
+                            File.Delete(docxFileTmpFile);
+                        OneNoteApp.Instance.Publish(page.OverrideOneNoteId, Path.GetFullPath(docxFileTmpFile), PublishFormat.pfWord);
+                    }
                 }
-                catch (COMException ex) when (page.OverrideOneNoteId == null && (ex.ErrorCode == unchecked((int)0x80042031) || ex.Message.Contains("0x80042031")))
+                finally
                 {
-                    // Sensitivity-labeled shared notebooks reject direct pfWord publish (hrPublishFormatUnsupportedForLabels);
-                    // clone into the unlabeled scratch notebook and publish from there.
-                    Log.Debug($"{page.OneNoteId}: direct docx publish hit 0x80042031; retrying via temporary scratch clone");
-                    page.OverrideOneNoteId = TemporaryNotebook.ClonePage(xmlPageContent);
-                    if (File.Exists(docxFileTmpFile))
-                        File.Delete(docxFileTmpFile);
-                    OneNoteApp.Instance.Publish(page.OverrideOneNoteId, Path.GetFullPath(docxFileTmpFile), PublishFormat.pfWord);
+                    TemporaryNotebook.DeleteClonedPage(page.OverrideOneNoteId);
                 }
 
                 Log.Debug($"{page.OneNoteId}: success");
@@ -187,7 +297,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 {
                     // If debug mode enabled, copy the page docx file next to the page md file
                     var docxFilePath = Path.ChangeExtension(GetPageMdFilePath(page), "docx");
-                    File.Copy(docxFileTmpFile, docxFilePath);
+                    File.Copy(docxFileTmpFile, docxFilePath, overwrite: true);
                 }
 
                 // Convert docx file into Md using PanDoc
@@ -200,26 +310,12 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     File.WriteAllText(mdPanDocFilePath, pageMd);
                 }
 
-                File.Delete(docxFileTmpFile);
+                if (File.Exists(docxFileTmpFile))
+                    File.Delete(docxFileTmpFile);
 
-                // Copy images extracted from DocX to Export folder and add them in the list of attachments of the page
-                try
-                {
-                    ExtractImagesToResourceFolder(page, ref pageMd);
-                }
-                catch (COMException ex)
-                {
-                    if (ex.Message.Contains("0x800706BE"))
-                    {
-                        LogError(page, ex, Localizer.GetString("ErrorWhileStartingOnenote"));
-                    }
-                    else
-                        LogError(page, ex, string.Format(Localizer.GetString("ErrorDuringOneNoteExport"), ex.Message));
-                }
-                catch (Exception ex)
-                {
-                    LogError(page, ex, Localizer.GetString("ErrorImageExtract"));
-                }
+                // Fail-loudly: do NOT swallow image extraction failures as fake page success (which previously
+                // left %TEMP% image paths in .md and recorded Status="ok" in IncrementalManifest).
+                ExtractImagesToResourceFolder(page, ref pageMd);
 
                 // Export all file attachments and get updated page markdown including md reference to attachments
                 ExportPageAttachments(page, ref pageMd);
@@ -228,7 +324,9 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 ConverterService.PageMdPostConversion(ref pageMd);
 
                 // Convert OneNote:// links to markdown links
-                pageMd = oneNoteLinkTranslatorService.ConvertOneNoteLinks(pageMd, GetPageWikilink);
+                pageMd = oneNoteLinkTranslatorService.ConvertOneNoteLinks(
+                    pageMd,
+                    (linkText, mdFilePath, targetPageId, inPipeTable) => GetPageWikilink(page, linkText, mdFilePath, targetPageId, inPipeTable));
 
                 // Apply post processing specific to an export format
                 pageMd = FinalizePageMdPostProcessing(page, pageMd);
@@ -237,7 +335,8 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
                 // Fail-loudly: warn about any image whose target file is missing on disk, so silent
                 // image loss (a known OneNote-sync failure mode) becomes an observable signal.
-                VerifyPageImages(page, pageMd);
+                int brokenImagesOnPage = VerifyPageImages(page, pageMd);
+                hadIncompleteMedia = missingCachedAttachments || brokenImagesOnPage > 0;
 
                 return true;
             }
@@ -258,10 +357,11 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
                         // Recreate OneNote COM component to avoid "Server RPC not available" errors
                         OneNoteApp.CleanUp();
+                        TemporaryNotebook.ResetSessionState();
                         Thread.Sleep(delayBeforeRetrySeconds * 1000);
                         OneNoteApp.RenewInstance();
 
-                        var retrySuccess = ExportPage(page, true);
+                        var retrySuccess = ExportPage(page, out hadIncompleteMedia, true);
                         if (retrySuccess)
                         {
                             Log.Information($"Page '{page.GetPageFileRelativePath(AppSettings.MdMaxFileLength)}': {Localizer.GetString("SuccessPageExportAfterRetry")}");
@@ -284,7 +384,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             }
         }
 
-        protected abstract string GetPageWikilink(string linkText, string mdFilePath, string pageId);
+        protected abstract string GetPageWikilink(Page sourcePage, string linkText, string mdFilePath, string pageId, bool inPipeTable = false);
 
         /// <summary>
         /// Incremental: true when this page can be skipped because it is unchanged in OneNote
@@ -296,31 +396,79 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             if (Manifest == null)
                 return false;
 
-            return Manifest.CanSkip(page, GetPageMdFilePath(page));
+            return Manifest.CanSkip(page, GetPageRelativePathInNotebook(page), GetPageMdFilePath(page));
         }
 
         /// <summary>
-        /// Incremental: record the outcome of a page export in the manifest and persist it
-        /// immediately, so an interrupted batch keeps the progress it has already made.
-        /// No-op when incremental export is disabled.
+        /// Incremental: record the outcome of a page export in the manifest, remove stale previous .md
+        /// when a page was renamed/moved, and checkpoint manifest periodically (plus immediately on error).
         /// </summary>
-        protected void RecordPageExport(Page page, bool success)
+        protected void RecordPageExport(Page page, bool success, bool hadIncompleteMedia = false, HashSet<string> activePagePaths = null)
         {
             if (Manifest == null)
                 return;
 
-            string relativePath;
-            try
+            var relativePath = GetPageRelativePathInNotebook(page);
+            var status = !success
+                ? IncrementalManifest.StatusError
+                : (hadIncompleteMedia ? IncrementalManifest.StatusIncompleteMedia : IncrementalManifest.StatusOk);
+
+            var previousRelativePath = Manifest.RecordPage(page, relativePath, status);
+
+            if (success && !string.IsNullOrEmpty(previousRelativePath))
             {
-                relativePath = Path.GetRelativePath(GetNotebookFolderPath(page.GetNotebook()), GetPageMdFilePath(page));
-            }
-            catch
-            {
-                relativePath = GetPageMdFilePath(page);
+                TryRemoveStaleMovedPageFile(page.GetNotebook(), previousRelativePath, relativePath, activePagePaths);
             }
 
-            Manifest.RecordPage(page, relativePath, success);
+            _unsavedManifestUpdates++;
+            if (!success || _unsavedManifestUpdates >= ManifestFlushInterval)
+            {
+                FlushManifest();
+            }
+        }
+
+        protected void FlushManifest()
+        {
+            if (Manifest == null)
+                return;
+
             Manifest.Save();
+            _unsavedManifestUpdates = 0;
+        }
+
+        private static void TryRemoveStaleMovedPageFile(Notebook notebook, string oldRelativePath, string newRelativePath, HashSet<string> activePagePaths)
+        {
+            try
+            {
+                var notebookRoot = Path.GetFullPath(GetNotebookFolderPath(notebook))
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+                var oldFullPath = Path.GetFullPath(Path.Combine(notebookRoot, oldRelativePath));
+
+                if (!oldFullPath.StartsWith(notebookRoot, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                if (activePagePaths != null && activePagePaths.Contains(oldFullPath))
+                    return;
+
+                if (File.Exists(oldFullPath))
+                {
+                    File.Delete(oldFullPath);
+                    Log.Information($"Incremental: removed stale file '{oldRelativePath}' after page moved/renamed to '{newRelativePath}'.");
+
+                    var oldDir = Path.GetDirectoryName(oldFullPath);
+                    if (!string.IsNullOrEmpty(oldDir)
+                        && oldDir.StartsWith(notebookRoot, StringComparison.OrdinalIgnoreCase)
+                        && Directory.Exists(oldDir)
+                        && !Directory.EnumerateFileSystemEntries(oldDir).Any())
+                    {
+                        Directory.Delete(oldDir, false);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Incremental: could not delete stale page file '{oldRelativePath}': {ex.Message}");
+            }
         }
 
         /// <summary>
@@ -331,14 +479,18 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// </summary>
         /// <param name="page">The page whose markdown was just written.</param>
         /// <param name="pageMd">The final markdown content written for the page.</param>
-        protected void VerifyPageImages(Page page, string pageMd)
+        protected int VerifyPageImages(Page page, string pageMd)
         {
             var pageMdFilePath = GetPageMdFilePath(page);
-            foreach (var missingRef in FindBrokenImageReferences(pageMd, pageMdFilePath))
+            var exportRoot = page.GetNotebook()?.ExportFolder;
+            int count = 0;
+            foreach (var missingRef in FindBrokenImageReferences(pageMd, pageMdFilePath, exportRoot))
             {
+                count++;
                 BrokenImagesInNotebook++;
                 Log.Warning($"Broken image in '{page.TitleWithNoInvalidChars(AppSettings.MdMaxFileLength)}': referenced file '{missingRef}' was not found on disk.");
             }
+            return count;
         }
 
         /// <summary>
@@ -348,31 +500,45 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// Resolution is done relative to the page's own md-file directory, matching what a Markdown
         /// renderer actually resolves, so the check reflects real rendering breakage. No COM dependency.
         /// </summary>
-        public static IEnumerable<string> FindBrokenImageReferences(string pageMd, string pageMdFilePath)
+        public static IEnumerable<string> FindBrokenImageReferences(string pageMd, string pageMdFilePath, string allowedExportRoot = null)
         {
             if (string.IsNullOrEmpty(pageMd))
                 yield break;
 
             var baseDir = Path.GetDirectoryName(Path.GetFullPath(pageMdFilePath)) ?? string.Empty;
+            string normalizedExportRoot = null;
+            if (!string.IsNullOrWhiteSpace(allowedExportRoot))
+            {
+                normalizedExportRoot = Path.GetFullPath(allowedExportRoot)
+                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            }
 
-            // ![alt](path)  and  <img ... src="path" ...>
+            // Strip fenced code blocks and inline code spans so Markdown examples do not trigger false alarms.
+            var scrubbed = Regex.Replace(pageMd, @"^([ \t]*)(`{3,}|~{3,})[^\r\n]*\r?\n[\s\S]*?\r?\n\1\2[ \t]*(?=\r?\n|$)", string.Empty, RegexOptions.Multiline);
+            scrubbed = Regex.Replace(scrubbed, @"`+[^`\r\n]*`+", string.Empty);
+
+            // ![alt](<path>) / ![alt](path)  and  <img ... src="path" | src='path' ...>
             var matches = Regex.Matches(
-                pageMd,
-                @"!\[[^\]]*\]\((?<mdpath>[^)\s]+)(?:\s+""[^""]*"")?\)|<img\b[^>]*?\bsrc\s*=\s*""(?<htmlpath>[^""]+)""[^>]*>",
+                scrubbed,
+                @"!\[[^\]]*\]\((?:<(?<mdangle>[^>]+)>|(?<mdpath>[^)\s]+))(?:\s+""[^""]*"")?\)|<img\b[^>]*?\bsrc\s*=\s*(?:""(?<htmlpath>[^""]+)""|'(?<htmlpathsq>[^']+)')[^>]*>",
                 RegexOptions.IgnoreCase);
 
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (Match m in matches)
             {
-                var raw = m.Groups["mdpath"].Success ? m.Groups["mdpath"].Value : m.Groups["htmlpath"].Value;
+                var raw = m.Groups["mdangle"].Success ? m.Groups["mdangle"].Value
+                        : m.Groups["mdpath"].Success ? m.Groups["mdpath"].Value
+                        : m.Groups["htmlpath"].Success ? m.Groups["htmlpath"].Value
+                        : m.Groups["htmlpathsq"].Value;
                 if (string.IsNullOrWhiteSpace(raw))
                     continue;
 
-                // Skip remote / inline references - we can only check local files.
+                // Skip remote, inline data, and Joplin internal (:/id) references.
                 if (Regex.IsMatch(raw, @"^(?:[a-z]+:)?//", RegexOptions.IgnoreCase) ||
                     raw.StartsWith("data:", StringComparison.OrdinalIgnoreCase) ||
-                    raw.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+                    raw.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase) ||
+                    raw.StartsWith(":/", StringComparison.Ordinal))
                     continue;
 
                 // Strip an optional URL fragment/anchor and decode percent-encoding from the path.
@@ -402,9 +568,43 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     continue;
                 }
 
-                if (!File.Exists(absPath) && seen.Add(raw))
+                bool leakedOutsideExport = normalizedExportRoot != null
+                    && !absPath.StartsWith(normalizedExportRoot, StringComparison.OrdinalIgnoreCase);
+
+                if ((!File.Exists(absPath) || leakedOutsideExport) && seen.Add(raw))
                     yield return raw;
             }
+        }
+
+        public static void ExtractPageAuthors(XElement xmlPageContent, XNamespace ns, out string author, out string lastModifiedBy)
+        {
+            var titleOe = xmlPageContent.Element(ns + "Title")?.Element(ns + "OE");
+            author = titleOe?.Attribute("author")?.Value
+                ?? xmlPageContent.Descendants(ns + "OE")
+                    .Select(oe => oe.Attribute("author")?.Value)
+                    .FirstOrDefault(v => !string.IsNullOrWhiteSpace(v));
+
+            DateTime latestMod = DateTime.MinValue;
+            string latestEditor = null;
+            foreach (var oe in xmlPageContent.Descendants(ns + "OE"))
+            {
+                var editor = oe.Attribute("lastModifiedBy")?.Value;
+                if (string.IsNullOrWhiteSpace(editor))
+                    continue;
+
+                if (DateTime.TryParse(oe.Attribute("lastModifiedTime")?.Value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var dt)
+                    && dt >= latestMod)
+                {
+                    latestMod = dt;
+                    latestEditor = editor;
+                }
+                else if (latestEditor == null)
+                {
+                    latestEditor = editor;
+                }
+            }
+
+            lastModifiedBy = latestEditor ?? titleOe?.Attribute("lastModifiedBy")?.Value;
         }
 
         /// <summary>
@@ -414,8 +614,8 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         // /!\ Copy a page in the temporary notebook is resource intensive and should be avoided when possible /!\
         /// </summary>
         /// <param name="xmlPageContent">Page to pre-process</param>
-        /// <returns>Temporary OneNote ID of changed pre-processed page or NULL if pre-processing do not changed page XML</returns>
-        private string PageXmlPreProcessing(XElement xmlPageContent)
+        /// <returns>True if pre-processing changed the page XML</returns>
+        public static bool TransformPageXml(XElement xmlPageContent)
         {
             // Trigger on any XML tree changes so we know that this page should be cloned to temporary notebook
             var isXmlChanged = false;
@@ -451,10 +651,8 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 EscapeStylingSpan(xmlPageContent, ns);
             }
 
-            if (isXmlChanged)
-                return TemporaryNotebook.ClonePage(xmlPageContent);
-            else
-                return null;
+            xmlPageContent.Changed -= ChangesHandler;
+            return isXmlChanged;
         }
 
         /// <summary>
@@ -475,8 +673,8 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             {
                 if (xmlText.FirstNode is not XCData cdataNode)
                 {
-                    // Only log if the tag is one we expect to handle
-                    Log.Warning($"Found T-element but no CDATA-element, with Value: '{xmlText?.Value}'");
+                    if (!string.IsNullOrEmpty(xmlText.Value))
+                        Log.Debug($"Found T-element without CDATA-element, with Value: '{xmlText.Value}'");
                     continue;
                 }
                 XCData innerNode = xmlText.FirstNode as XCData;
@@ -510,56 +708,56 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
 
         private static readonly string HorizontalBar = "---" + Environment.NewLine + Environment.NewLine;
-        private void AddHorizontalBarBeforeTextblocks(XElement xmlPageContent, XNamespace ns)
+        private static void AddHorizontalBarBeforeTextblocks(XElement xmlPageContent, XNamespace ns)
         {
             // Skip the first outline element
             foreach (var outline in xmlPageContent.Descendants(ns + "Outline").Skip(1))
             {
-                // Find the first <T> element with a CDATA node (to be sure)
-                var textElement = outline
-                    .Descendants(ns + "T")
-                    .FirstOrDefault(e => e.LastNode != null && e.LastNode.NodeType.ToString() == "CDATA");
-
-                if (textElement == null)
+                var oeChildren = outline.Element(ns + "OEChildren");
+                if (oeChildren == null || !oeChildren.Descendants(ns + "T").Any(t => !string.IsNullOrWhiteSpace(t.Value)))
                     continue;
 
-                // Add a new line with the horizontal bar before the text element
+                // Insert separator at the top of the Outline's OEChildren, never inside a nested Table cell.
                 var emptyLineXml = new XElement(ns + "OE", new XAttribute("alignment", "left"),
                     new XElement(ns + "T", 
                     new XCData($"{HorizontalBar}")));
-                textElement.Parent?.Parent?.AddFirst(emptyLineXml);
+                oeChildren.AddFirst(emptyLineXml);
             }
         }
 
         const int EmSpacesPerIndent = 2;
-        private void ConvertIndentation(XElement xmlPageContent, XNamespace ns, IndentingStyleEnum indentStyle)
+        private static void ConvertIndentation(XElement xmlPageContent, XNamespace ns, IndentingStyleEnum indentStyle)
         {
             string defaultFontSize = getQuickStyleFontsize(xmlPageContent, ns);
-            foreach (var textElement in xmlPageContent.Descendants(ns + "T"))
+            foreach (var oe in xmlPageContent.Descendants(ns + "OE"))
             {
-                // Determine indentation level and skip if not indented
-                int indentLevel = textElement.Ancestors(ns + "OEChildren").Count() - 1;
+                if (oe.Ancestors(ns + "Title").Any() || oe.Ancestors(ns + "Table").Any())
+                    continue;
+
+                int indentLevel = oe.Ancestors(ns + "OEChildren").Count() - 1;
                 if (indentLevel <= 0)
                     continue;
 
                 // If already a list, we can skip it
-                var prevEl = textElement.PreviousNode as XElement;
-                if (prevEl?.Name.LocalName == "List")
+                if (oe.Element(ns + "List") != null)
                     continue;
 
-                // If inside a table, we skip it
-                if (textElement.Ancestors(ns + "Table").Count() > 0)
+                var firstTextElement = oe.Elements(ns + "T").FirstOrDefault();
+                if (firstTextElement == null)
                     continue;
 
-                // TODO: check of in tabel!
                 switch (indentStyle)
                 {
                     case IndentingStyleEnum.ConvertToEmSpaces:
-                        textElement.Value = Repeat("&emsp;", indentLevel * EmSpacesPerIndent) + textElement.Value;
+                        var prefix = Repeat("&emsp;", indentLevel * EmSpacesPerIndent);
+                        if (firstTextElement.FirstNode is XCData cdata)
+                            cdata.Value = prefix + cdata.Value;
+                        else
+                            firstTextElement.ReplaceNodes(new XCData(prefix + firstTextElement.Value));
                         break;
                     case IndentingStyleEnum.ConvertToBullets:
                         var bulletList = CreateListElement(ns, indentLevel, defaultFontSize);
-                        textElement.AddBeforeSelf(bulletList);
+                        firstTextElement.AddBeforeSelf(bulletList);
                         break;
                 }
             }
@@ -569,7 +767,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         //      <one:List>
         //          <one:Bullet bullet = "13" fontSize = "11.0"/>
         //      </one:List>
-        private XElement CreateListElement(XNamespace ns, int indentLevel, string fontSize)
+        private static XElement CreateListElement(XNamespace ns, int indentLevel, string fontSize)
         {
             return new XElement(ns + "List",
                 new XElement(ns + "Bullet",
@@ -577,7 +775,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     new XAttribute("fontSize", fontSize)));
         }
 
-        public string Repeat(string text, int n)
+        public static string Repeat(string text, int n)
         {
             var textAsSpan = text.AsSpan();
             var span = new Span<char>(new char[textAsSpan.Length * n]);
@@ -589,7 +787,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             return span.ToString();
         }
 
-        private Dictionary<string, string[]> GetTagDefDict(XElement xmlPageContent, XNamespace ns) {
+        private static Dictionary<string, string[]> GetTagDefDict(XElement xmlPageContent, XNamespace ns) {
             // Get all tag definitions from the page content
             Dictionary<string, string[]> tags = [];
 
@@ -611,8 +809,6 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             return tags;
         }
 
-
-
         /// <summary>
         /// Convert Onenote tags to custom tags/emoticons in the text content so the tag information is conveyed to end result.
         /// In theory you could try and replace the custom tags with markdown compatible elements (e.g. for tasks), but this has too many edge cases (e.g. task in table).
@@ -620,42 +816,58 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// </summary>
         /// <param name="xmlPageContent"></param>
         /// <param name="ns"></param>
-        private void ConvertOnenoteTags(XElement xmlPageContent, XNamespace ns)
+        private static void ConvertOnenoteTags(XElement xmlPageContent, XNamespace ns)
         {
             var tagsDef = GetTagDefDict(xmlPageContent, ns);
 
-            // Find occurances and replace
-            foreach (var tagElement in xmlPageContent.Descendants(ns + "Tag"))
+            var tagsByParagraph = xmlPageContent.Descendants(ns + "Tag")
+                .Where(t => t.Parent != null)
+                .GroupBy(t => t.Parent);
+
+            foreach (var group in tagsByParagraph)
             {
-                if (tagElement.Parent == null || tagElement.Parent.Descendants(ns + "T").Count() == 0)
+                var oe = group.Key;
+                var textElements = oe.Elements(ns + "T").ToList();
+                if (textElements.Count == 0)
+                    continue;
+
+                if (textElements[0].FirstNode is not XCData firstCdata)
                 {
-                    // No known text element associated to the tag, we skip it
+                    if (!string.IsNullOrEmpty(textElements[0].Value))
+                        Log.Warning($"Found tag, but couldn't add custom tag. No CDATA-field found for element with content: '{textElements[0].Value}'");
                     continue;
                 }
 
-                // Get the corresponding text element
-                XElement textElement = tagElement.Parent.Descendants(ns + "T").First() as XElement;
-                if (textElement.FirstNode is not XCData)
+                var lastCdata = textElements[^1].FirstNode as XCData ?? firstCdata;
+                var prefixParts = new List<string>();
+                bool wrapHighlight = false;
+
+                foreach (var tagElement in group)
                 {
-                    Log.Warning($"Found tag, but couldn't add custom tag. No CDATA-field found for element with content: '{textElement?.Value}'");
-                    continue;
+                    var tagIndex = tagElement.Attribute("index")?.Value;
+                    if (string.IsNullOrEmpty(tagIndex) || !tagsDef.TryGetValue(tagIndex, out var customTagSymbols))
+                        continue;
+
+                    string customTag = customTagSymbols.Length > 1 && tagElement.Attribute("completed")?.Value == "true"
+                        ? customTagSymbols[1]
+                        : customTagSymbols[0];
+
+                    if (customTag == "==")
+                        wrapHighlight = true;
+                    else
+                        prefixParts.Add(customTag);
                 }
 
-                var tagIndex = tagElement.Attribute("index")?.Value;
-                if (!tagsDef.ContainsKey(tagIndex))
-                    continue;
+                if (wrapHighlight)
+                {
+                    firstCdata.Value = "==" + firstCdata.Value;
+                    lastCdata.Value = lastCdata.Value + "==";
+                }
 
-                // Determine which custom tag to use
-                var customTagSymbols = tagsDef[tagElement.Attribute("index")?.Value];
-                string customTag = customTagSymbols.Length > 1 && tagElement.Attribute("completed")?.Value == "true" ? customTagSymbols[1] : customTagSymbols[0];
-
-                // Add custom tag right before the tasks inner content
-                XCData innerNode = textElement.FirstNode as XCData;
-                var endtag = customTag == "==" ? "==" : "";
-                var spacer = customTag == "==" ? "" : " ";
-
-                innerNode.Value = $"{customTag}{spacer}{innerNode.Value}{endtag}";
-                if (!innerNode.Value.EndsWith("\n&nbsp;\n")) innerNode.Value += "\n&nbsp;\n";
+                if (prefixParts.Count > 0)
+                {
+                    firstCdata.Value = string.Join(" ", prefixParts) + " " + firstCdata.Value;
+                }
             }
         }
 
@@ -704,9 +916,9 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
                     Directory.CreateDirectory(Path.GetDirectoryName(exportFilePath));
 
-                    // Copy attachment file into export folder
-                    File.Copy(attach.ActualSourceFilePath, exportFilePath);
-                    //File.SetAttributes(exportFilePath, FileAttributes.Normal); // Prevent exception during removing of export directory
+                    // Copy attachment file into export folder (idempotent when content-addressed file already exists)
+                    if (!File.Exists(exportFilePath))
+                        File.Copy(attach.ActualSourceFilePath, exportFilePath, overwrite: true);
 
                     // Update page markdown to insert md references to attachments
                     InsertPageMdAttachmentReference(ref pageMdFileContent, attach, GetAttachmentMdReference);
@@ -730,29 +942,80 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// </summary>
         /// <param name="pageMdFileContent"></param>
         /// <param name="attach"></param>
-        private static void InsertPageMdAttachmentReference(ref string pageMdFileContent, Attachement attach, Func<Attachement, string> getAttachMdReferenceMethod)
+        public static void InsertPageMdAttachmentReference(ref string pageMdFileContent, Attachement attach, Func<Attachement, string> getAttachMdReferenceMethod)
         {
-            var pageMdFileContentModified = Regex.Replace(pageMdFileContent, "(\\\\<){2}(?<fileName>.*)(\\\\>){2}", delegate (Match match)
-            {
-                var refFileName = match.Groups["fileName"]?.Value ?? "";
-                var attachOriginalFileName = attach.OneNotePreferredFileName;
-                var attachMdRef = getAttachMdReferenceMethod(attach);
+            var attachOriginalFileName = attach.OneNotePreferredFileName ?? attach.FriendlyFileName ?? string.Empty;
+            var attachMdRef = (getAttachMdReferenceMethod(attach) ?? string.Empty)
+                .Replace(" ", "%20")
+                .Replace("(", "%28")
+                .Replace(")", "%29");
+            var escapedLabel = attachOriginalFileName.Replace("[", "\\[").Replace("]", "\\]");
 
-                if (refFileName.Equals(attachOriginalFileName))
+            bool replacedCurrent = false;
+            var pageMdFileContentModified = Regex.Replace(
+                pageMdFileContent,
+                @"(\\<){2}(?<fileName>(?:(?!\\<\\<|\\>\\>)[^\r\n])+)(\\>){2}",
+                match =>
                 {
-                    // reference found is corresponding to the attachment being processed
-                    return $"[{attachOriginalFileName}]({attachMdRef})";
-                }
-                else
-                {
-                    // not the current attachment, ignore
+                    if (replacedCurrent)
+                        return match.Value;
+
+                    var refFileName = match.Groups["fileName"]?.Value ?? string.Empty;
+                    if (refFileName.Equals(attachOriginalFileName, StringComparison.Ordinal))
+                    {
+                        replacedCurrent = true;
+                        return $"[{escapedLabel}]({attachMdRef})";
+                    }
+
                     return match.Value;
-                }
-            });
+                });
 
             pageMdFileContent = pageMdFileContentModified;
         }
 
+        private static string ComputeContentHashId(string filePath)
+        {
+            using var stream = File.OpenRead(filePath);
+            var hash = SHA256.HashData(stream);
+            return Convert.ToHexString(hash)[..32].ToLowerInvariant();
+        }
+
+        private static string ConvertMetafileToPngIfNeeded(string sourcePath)
+        {
+            var ext = Path.GetExtension(sourcePath);
+            if (!string.Equals(ext, ".emf", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(ext, ".wmf", StringComparison.OrdinalIgnoreCase))
+            {
+                return sourcePath;
+            }
+
+            var pngPath = Path.ChangeExtension(sourcePath, ".png");
+            if (File.Exists(pngPath))
+                return pngPath;
+
+            try
+            {
+                using var image = Image.FromFile(sourcePath);
+                int width = Math.Max(1, image.Width);
+                int height = Math.Max(1, image.Height);
+                using var bitmap = new Bitmap(width, height);
+                bitmap.SetResolution(
+                    image.HorizontalResolution > 0 ? image.HorizontalResolution : 96f,
+                    image.VerticalResolution > 0 ? image.VerticalResolution : 96f);
+                using (var graphics = Graphics.FromImage(bitmap))
+                {
+                    graphics.Clear(Color.White);
+                    graphics.DrawImage(image, 0, 0, width, height);
+                }
+                bitmap.Save(pngPath, ImageFormat.Png);
+                return pngPath;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Could not convert metafile '{Path.GetFileName(sourcePath)}' to PNG; keeping original format: {ex.Message}");
+                return sourcePath;
+            }
+        }
 
         /// <summary>
         /// Replace PanDoc IMG HTML tag by markdown reference and copy image file into notebook export directory
@@ -762,17 +1025,29 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// <param name="resourceFolderPath">The path to the notebook folder where store attachments</param>
         public void ExtractImagesToResourceFolder(Page page, ref string mdFileContent)
         {
-            
-            string processImgTag(string tag, bool outputHtmlTag)
+            string processImgTag(string imgTagHtml, bool outputHtmlTag)
             {
-                // http://regexstorm.net/tester
-                string regexImgAttributes = "<img src=\"(?<src>[^\"]+)\".* />";
+                var imgMatch = Regex.Match(
+                    imgTagHtml,
+                    @"\bsrc\s*=\s*(?:""(?<src>[^""]+)""|'(?<src>[^']+)')",
+                    RegexOptions.IgnoreCase | RegexOptions.Singleline);
+                if (!imgMatch.Success)
+                    return imgTagHtml;
 
-                MatchCollection matches = Regex.Matches(tag, regexImgAttributes, RegexOptions.IgnoreCase);
-                Match imgMatch = matches[0];
+                var rawSrc = WebUtility.HtmlDecode(imgMatch.Groups["src"].Value)?.Trim();
+                if (string.IsNullOrEmpty(rawSrc) ||
+                    Regex.IsMatch(rawSrc, @"^(?:[a-z]+:)?//", RegexOptions.IgnoreCase) ||
+                    rawSrc.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                {
+                    return imgTagHtml;
+                }
 
-                var panDocHtmlImgTagPath = Path.GetFullPath(imgMatch.Groups["src"].Value);
-                panDocHtmlImgTagPath = WebUtility.HtmlDecode(panDocHtmlImgTagPath);
+                var panDocHtmlImgTagPath = Path.GetFullPath(rawSrc);
+                if (File.Exists(panDocHtmlImgTagPath))
+                {
+                    panDocHtmlImgTagPath = ConvertMetafileToPngIfNeeded(panDocHtmlImgTagPath);
+                }
+
                 Attachement imgAttach = page.ImageAttachements.Where(img => PathExtensions.PathEquals(img.ActualSourceFilePath, panDocHtmlImgTagPath)).FirstOrDefault();
 
                 // Only add a new attachment if this is the first time the image is referenced in the page
@@ -781,6 +1056,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     // Add a new attachment to current page
                     imgAttach = new Attachement(page)
                     {
+                        Id = File.Exists(panDocHtmlImgTagPath) ? ComputeContentHashId(panDocHtmlImgTagPath) : Guid.NewGuid().ToString("N"),
                         Type = AttachementType.Image,
                         ActualSourceFilePath = Path.GetFullPath(panDocHtmlImgTagPath),
                         OriginalUserFilePath = Path.GetFullPath(panDocHtmlImgTagPath) // Not really a user file path but a PanDoc temp file
@@ -791,7 +1067,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     EnsureAttachmentFileIsNotUsed(page, imgAttach);
                 }
 
-                var attachRef = GetAttachmentMdReference(imgAttach);
+                var attachRef = GetAttachmentMdReference(imgAttach).Replace(" ", "%20");
 
                 // Alt text deliberately left empty: the only label available here is the
                 // PanDoc/OneNote-cache file name, which is an opaque GUID (e.g. "a3f9c2e1bd...").
@@ -805,32 +1081,31 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     return $"![]({attachRef})";
             }
 
-            // Match <IMG> tags and any html cell tags arround
-            string pattern = @"(?<cellTagStart><(?:td|th)\b[^>]*>(?:(?!<\/(?:td|th)>)[\s\S])*?)?(?<imgTag><img\b[^>]*>)(?<cellTagEnd>(?:(?!<\/(?:td|th)>)[\s\S])*?<\/(?:td|th)>)?";
+            // Precompute HTML table cell spans so multiple <img> tags inside the same <td>/<th> are ALL processed individually.
+            var cellSpans = Regex.Matches(mdFileContent, @"<(?:td|th)\b[^>]*>[\s\S]*?<\/(?:td|th)>", RegexOptions.IgnoreCase)
+                .Select(m => (Start: m.Index, End: m.Index + m.Length))
+                .ToList();
 
-            var pageTxtModified = Regex.Replace(mdFileContent, pattern, delegate (Match match)
-            {
-                string imageTag = match.ToString();
-
-                Group cellTagStart = match.Groups["cellTagStart"];
-                Group imgTag = match.Groups["imgTag"];
-                Group cellTagEnd = match.Groups["cellTagEnd"];
-
-                var imgNestedInHtmlTable = cellTagStart.Success || cellTagEnd.Success;
-
-                var newImg = processImgTag(imageTag, imgNestedInHtmlTable);
-
-                return $"{cellTagStart.Value}{newImg}{cellTagEnd.Value}";
-            });
-
+            var pageTxtModified = Regex.Replace(
+                mdFileContent,
+                @"<img\b[^>]*>",
+                match =>
+                {
+                    bool imgNestedInHtmlTable = cellSpans.Any(s => match.Index >= s.Start && match.Index < s.End);
+                    return processImgTag(match.Value, imgNestedInHtmlTable);
+                },
+                RegexOptions.IgnoreCase | RegexOptions.Singleline);
 
             // Move attachments file into output resource folder and delete tmp file
-            // In case of duplicate files, suffix attachment file name
             foreach (var attach in page.ImageAttachements)
             {
+                if (!File.Exists(attach.ActualSourceFilePath))
+                    continue;
+
                 var attachFilePath = GetAttachmentFilePath(attach);
                 Directory.CreateDirectory(Path.GetDirectoryName(attachFilePath));
-                File.Copy(attach.ActualSourceFilePath, attachFilePath);
+                if (!File.Exists(attachFilePath))
+                    File.Copy(attach.ActualSourceFilePath, attachFilePath, overwrite: true);
                 File.Delete(attach.ActualSourceFilePath);
             }
 
@@ -857,9 +1132,10 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 var candidateFilePath = cmpt == 0 ? attachmentFilePath :
                     $"{Path.ChangeExtension(attachmentFilePath, null)}-{cmpt}{Path.GetExtension(attachmentFilePath)}";
 
-                var attachmentFileNameAlreadyUsed = page.GetNotebook().GetAllAttachments().Any(a => a != attach && PathExtensions.PathEquals(GetAttachmentFilePath(a), candidateFilePath));
+                // Content-addressed attachments share the same Id when their file bytes are identical; only disambiguate distinct content.
+                var attachmentFileNameAlreadyUsed = page.GetNotebook().GetAllAttachments()
+                    .Any(a => a != attach && !string.Equals(a.Id, attach.Id, StringComparison.OrdinalIgnoreCase) && PathExtensions.PathEquals(GetAttachmentFilePath(a), candidateFilePath));
 
-                // because of using guid, this step should no longer needed and need to be removed
                 if (!attachmentFileNameAlreadyUsed)
                 {
                     if (cmpt > 0)
@@ -873,53 +1149,34 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
         }
 
-
-        /// <summary>
-        /// Suffix the page file name if it conflicts with an other page previously attached to the notebook export
-        /// </summary>
-        /// <param name="page">The parent Page</param>
-        /// <param name="attach">The attachment</param>
-        private void EnsurePageUniquenessPerSection(Page page)
+        private void ProcessPageAttachments(XNamespace ns, Page page, XElement xmlPageContent, out bool missingCachedFiles)
         {
-            var notUseFileNameFound = false;
-            var cmpt = 0;
-            var pageFilePath = GetPageMdFilePath(page);
-
-            while (!notUseFileNameFound)
-            {
-                var candidateFilePath = cmpt == 0 ? pageFilePath :
-                    $"{Path.ChangeExtension(pageFilePath, null)}-{cmpt}.md";
-
-                var attachmentFileNameAlreadyUsed = page.Parent.Childs.OfType<Page>().Any(p => p != page && PathExtensions.PathEquals(GetPageMdFilePath(p), candidateFilePath));
-
-                if (!attachmentFileNameAlreadyUsed)
-                {
-                    if (cmpt > 0)
-                        page.OverridePageFilePath = candidateFilePath;
-
-                    notUseFileNameFound = true;
-                }
-                else
-                    cmpt++;
-            }
-        }
-
-        private static void ProcessPageAttachments(XNamespace ns, Page page, XElement xmlPageContent)
-        {
+            missingCachedFiles = false;
             foreach (var xmlAttachment in xmlPageContent.Descendants(ns + "InsertedFile").Concat(xmlPageContent.Descendants(ns + "MediaFile")))
             {
+                var cachePath = xmlAttachment.Attribute("pathCache")?.Value;
+                var sourcePath = xmlAttachment.Attribute("pathSource")?.Value;
+                var preferredName = xmlAttachment.Attribute("preferredName")?.Value;
+
+                if (string.IsNullOrEmpty(cachePath) || !File.Exists(cachePath))
+                {
+                    missingCachedFiles = true;
+                    MissingAttachmentsInNotebook++;
+                    var displayName = preferredName ?? Path.GetFileName(sourcePath) ?? "(unnamed attachment)";
+                    Log.Warning($"Missing attachment in '{page.TitleWithNoInvalidChars(AppSettings.MdMaxFileLength)}': OneNote local cache file for '{displayName}' is unavailable (sync incomplete).");
+                    continue;
+                }
+
                 var fileAttachment = new Attachement(page)
                 {
-                    ActualSourceFilePath = xmlAttachment.Attribute("pathCache")?.Value,
-                    OriginalUserFilePath = xmlAttachment.Attribute("pathSource")?.Value,
-                    OneNotePreferredFileName = xmlAttachment.Attribute("preferredName")?.Value,
+                    Id = ComputeContentHashId(cachePath),
+                    ActualSourceFilePath = cachePath,
+                    OriginalUserFilePath = sourcePath,
+                    OneNotePreferredFileName = preferredName,
                     Type = AttachementType.File
                 };
 
-                if (fileAttachment.ActualSourceFilePath != null)
-                {
-                    page.Attachements.Add(fileAttachment);
-                }
+                page.Attachements.Add(fileAttachment);
             }
         }
     }

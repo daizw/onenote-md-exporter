@@ -34,5 +34,10 @@ namespace alxnbl.OneNoteMdExporter.Models
         /// produces an observable signal instead of a quietly broken export.
         /// </summary>
         public int BrokenImageCount { get; set; } = 0;
+
+        /// <summary>
+        /// Number of file/media attachments whose OneNote local cache file was unavailable during export.
+        /// </summary>
+        public int MissingAttachmentCount { get; set; } = 0;
     }
 }

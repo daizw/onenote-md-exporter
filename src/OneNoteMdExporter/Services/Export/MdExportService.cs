@@ -6,6 +6,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Collections.Generic;
+using System.Text;
 using YamlDotNet.Serialization;
 using YamlDotNet.Serialization.Converters;
 using YamlDotNet.Serialization.NamingConventions;
@@ -95,29 +96,45 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                     throw new InvalidOperationException("Cannot call ExportSection on section group with MdExport");
 
                 // Get pages list and collect metadata
-                var pages = OneNoteApp.Instance.FillSectionPages(section).Where(p => string.IsNullOrEmpty(pageNameFilter) || p.Title == pageNameFilter).ToList();
+                var sectionPages = OneNoteApp.Instance.FillSectionPages(section);
+                EnsureSectionPagesUniqueness(section);
+                var pages = sectionPages.Where(p => string.IsNullOrEmpty(pageNameFilter) || p.Title == pageNameFilter).ToList();
                 allPages.AddRange(pages);
             }
+
+            // Register final disambiguated paths and cached/resolved ProgrammaticIds for all pages in the notebook
+            var allNotebookPages = sections.SelectMany(s => s.Childs.OfType<Page>()).ToList();
+            RegisterPagesForLinkTranslation(allNotebookPages);
+            var activePagePaths = new HashSet<string>(
+                allNotebookPages.Select(p => Path.GetFullPath(GetPageMdFilePath(p))),
+                StringComparer.OrdinalIgnoreCase);
 
             // Phase 2: Export content and convert to markdown
             Log.Information("\n" + Localizer.GetString("NotebookProcessingStartingPhase2"));
             int cmptPage = 0;
-            foreach (Page page in allPages)
+            try
             {
-                Log.Information($"- {Localizer.GetString("Page")} {++cmptPage}/{allPages.Count} : {page.Parent.Title} / {page.TitleWithPageLevelTabulation}");
-
-                if (CanSkipPage(page))
+                foreach (Page page in allPages)
                 {
-                    Log.Information($"  -> skipped (unchanged since last export)");
-                    result.PagesSkipped++;
-                    continue;
+                    Log.Information($"- {Localizer.GetString("Page")} {++cmptPage}/{allPages.Count} : {page.Parent.Title} / {page.TitleWithPageLevelTabulation}");
+
+                    if (CanSkipPage(page))
+                    {
+                        Log.Information($"  -> skipped (unchanged since last export)");
+                        result.PagesSkipped++;
+                        continue;
+                    }
+
+                    var success = ExportPage(page, out bool hadIncompleteMedia);
+
+                    if (!success) result.PagesOnError++;
+
+                    RecordPageExport(page, success, hadIncompleteMedia, activePagePaths);
                 }
-
-                var success = ExportPage(page);
-
-                if (!success) result.PagesOnError++;
-
-                RecordPageExport(page, success);
+            }
+            finally
+            {
+                FlushManifest();
             }
 
             if (AppSettings.IncrementalExport)
@@ -125,15 +142,21 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
             // Surface broken-image diagnostics collected while exporting the pages.
             result.BrokenImageCount = BrokenImagesInNotebook;
+            result.MissingAttachmentCount = MissingAttachmentsInNotebook;
             if (result.BrokenImageCount > 0)
                 Log.Warning($"{result.BrokenImageCount} broken image reference(s) detected across the export - the referenced files are missing on disk. Try enabling 'Download all files and images' in OneNote sync options, then re-export.");
+            if (result.MissingAttachmentCount > 0)
+                Log.Warning($"{result.MissingAttachmentCount} attachment(s) were not cached locally by OneNote during export. Affected pages will be retried automatically on the next --incremental run after sync completes.");
 
             return result;
         }
 
         protected override void WritePageMdFile(Page page, string pageMd)
         {
-            File.WriteAllText(GetPageMdFilePath(page), pageMd);
+            var targetPath = GetPageMdFilePath(page);
+            var tmpPath = targetPath + ".tmp";
+            File.WriteAllText(tmpPath, pageMd, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            File.Move(tmpPath, targetPath, overwrite: true);
         }
 
         protected override void FinalizeExportPageAttachments(Page page, Attachement attachment)
@@ -159,45 +182,81 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
             return res;
         }
 
-        protected override string GetPageWikilink(string linkText, string mdFilePath, string pageId)
+        protected override string GetPageWikilink(Page sourcePage, string linkText, string mdFilePath, string pageId, bool inPipeTable = false)
         {
-            var normalizedPath = mdFilePath.Replace('\\', '/');
+            var cleanRelNoExt = (mdFilePath ?? string.Empty).Replace('\\', '/').TrimStart('/');
 
             if (AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.ConvertToWikilink)
             {
-                // For Wikilinks, we use the format [[MdFilePath]] or [[MdFilePath|Display Text]]
-                return normalizedPath == linkText ?
-                    $"[[{normalizedPath}]]" :
-                    $"[[{normalizedPath}|{linkText}]]";
+                var safeAlias = (linkText ?? string.Empty).Replace("|", "\\|");
+                var sep = inPipeTable ? "\\|" : "|";
+                return cleanRelNoExt == linkText ?
+                    $"[[{cleanRelNoExt}]]" :
+                    $"[[{cleanRelNoExt}{sep}{safeAlias}]]";
             }
             else // ConvertToMarkdown
             {
-                normalizedPath = normalizedPath.Replace(" ", "%20");
-                return $"[{linkText}]({normalizedPath}.md)";
+                string relTargetWithExt;
+                if (sourcePage?.GetNotebook() != null)
+                {
+                    var targetAbsPath = Path.Combine(GetNotebookFolderPath(sourcePage.GetNotebook()), cleanRelNoExt.Replace('/', Path.DirectorySeparatorChar) + ".md");
+                    var sourceDir = Path.GetDirectoryName(GetPageMdFilePath(sourcePage)) ?? GetNotebookFolderPath(sourcePage.GetNotebook());
+                    relTargetWithExt = Path.GetRelativePath(sourceDir, targetAbsPath).Replace('\\', '/');
+                }
+                else
+                {
+                    relTargetWithExt = cleanRelNoExt + ".md";
+                }
+
+                relTargetWithExt = relTargetWithExt
+                    .Replace(" ", "%20")
+                    .Replace("(", "%28")
+                    .Replace(")", "%29");
+                var safeText = (linkText ?? string.Empty).Replace("[", "\\[").Replace("]", "\\]");
+                return $"[{safeText}]({relTargetWithExt})";
             }
         }
 
-        private static string AddFrontMatterHeader(Page page, string pageMd)
+        public static string AddFrontMatterHeader(Page page, string pageMd)
         {
+            string sectionPath = null;
+            if (page.Parent is Section sec)
+            {
+                var notebookRootName = page.GetNotebook()?.GetPath(AppSettings.MdMaxFileLength);
+                var rawSecPath = sec.GetPath(AppSettings.MdMaxFileLength).Replace('\\', '/');
+                if (!string.IsNullOrEmpty(notebookRootName) && rawSecPath.StartsWith(notebookRootName + "/", StringComparison.OrdinalIgnoreCase))
+                    sectionPath = rawSecPath[(notebookRootName.Length + 1)..];
+                else
+                    sectionPath = sec.Title;
+            }
+
             var headerModel = new FrontMatterHeader
             {
                 Title = page.Title,
+                Section = sectionPath,
+                Author = string.IsNullOrWhiteSpace(page.Author) ? null : page.Author,
+                LastModifiedBy = string.IsNullOrWhiteSpace(page.LastModifiedBy) ? null : page.LastModifiedBy,
                 Created = page.CreationDate,
                 Updated = page.LastModificationDate
             };
 
             var serializer = new SerializerBuilder()
                 .WithNamingConvention(CamelCaseNamingConvention.Instance)
+                .ConfigureDefaultValuesHandling(DefaultValuesHandling.OmitNull)
                 .WithTypeConverter(new DateTimeConverter(formats: AppSettings.FrontMatterDateFormat, kind: DateTimeKind.Local))
                 .Build();
             var headerYaml = serializer.Serialize(headerModel);
+            var nl = Environment.NewLine;
 
-            return "---\n" + headerYaml + "---\n\n" + pageMd;
+            return $"---{nl}{headerYaml}---{nl}{nl}{pageMd}";
         }
 
         private class FrontMatterHeader
         {
             public string Title { get; set; }
+            public string Section { get; set; }
+            public string Author { get; set; }
+            public string LastModifiedBy { get; set; }
             public DateTime Updated { get; set; }
             public DateTime Created { get; set; }
         }

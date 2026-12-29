@@ -46,9 +46,7 @@ namespace alxnbl.OneNoteMdExporter.Models
 
         public string GetPath(int pageTitleMaxLength)
         {
-            var segment = Title.RemoveInvalidFileNameChars().TrimEnd().Left(pageTitleMaxLength).TrimEnd(' ', '.');
-            if (string.IsNullOrEmpty(segment))
-                segment = "_";
+            var segment = Title.SanitizeFileNameSegment(pageTitleMaxLength, "_");
             if (Parent == null)
                 return segment;
             else
@@ -80,7 +78,7 @@ namespace alxnbl.OneNoteMdExporter.Models
         public string GetNotebookPath()
         {
             if (Parent == null)
-                return Title.RemoveInvalidFileNameChars();
+                return Title.SanitizeFileNameSegment(AppSettings.MdMaxFileLength, "_");
             else
                 return Parent.GetNotebookPath();
         }

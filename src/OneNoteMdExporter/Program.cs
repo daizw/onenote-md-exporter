@@ -46,14 +46,18 @@ namespace alxnbl.OneNoteMdExporter
 
             [Option("incremental", Required = false, HelpText = "Incremental export: write to a stable folder and skip pages unchanged in OneNote since the last run (uses onenote-export-manifest.json). Resumes interrupted exports instead of restarting from scratch.")]
             public bool Incremental { get; set; }
+
+            [Option('o', "output", Required = false, HelpText = "Custom root output folder (defaults to Exports folder)")]
+            public string OutputFolder { get; set; }
         }
 
-        public static void Main(params string[] args)
+        public static int Main(params string[] args)
         {
             // Fix console encoding
             Console.OutputEncoding = System.Text.Encoding.UTF8;
 
             // Run main app code
+            int exitCode = 0;
             Parser.Default.ParseArguments<Options>(args)
                    .WithParsed(options =>
                    {
@@ -62,22 +66,40 @@ namespace alxnbl.OneNoteMdExporter
                        if (string.IsNullOrEmpty(options.SectionName))
                            options.PageName = string.Empty;
 
-                       RunOptions(options);
+                       exitCode = RunOptions(options);
+                   })
+                   .WithNotParsed(errors =>
+                   {
+                       exitCode = errors.Any(e => e.Tag != ErrorType.HelpRequestedError && e.Tag != ErrorType.VersionRequestedError) ? 1 : 0;
                    });
+            return exitCode;
         }
 
-        private static void RunOptions(Options opts)
+        private static void ApplyCliOverrides(Options opts)
+        {
+            if (opts.Debug)
+                AppSettings.Debug = true;
+            AppSettings.IncrementalExport = opts.Incremental;
+            if (!string.IsNullOrWhiteSpace(opts.OutputFolder))
+                AppSettings.OutputFolder = opts.OutputFolder;
+        }
+
+        private static int RunOptions(Options opts)
         {
             AppSettings.LoadAppSettings();
-            AppSettings.Debug = opts.Debug;
-            AppSettings.IncrementalExport = opts.Incremental;
+            ApplyCliOverrides(opts);
 
-            Log.Debug("Debug mode: {DebugMode}", AppSettings.Debug);
             InitLogger();
+            Log.Debug("Debug mode: {DebugMode}", AppSettings.Debug);
 
             try
             {
-                AppDomain.CurrentDomain.ProcessExit += new EventHandler((_, _) => OneNoteApp.CleanUp());
+                AppDomain.CurrentDomain.ProcessExit += new EventHandler((_, _) =>
+                {
+                    if (!AppSettings.Debug && !AppSettings.KeepOneNoteTempFiles)
+                        TemporaryNotebook.CleanUp();
+                    OneNoteApp.CleanUp();
+                });
                 OneNoteApp.RenewInstance();
                 Log.Debug("OneNote instance renewed successfully");
             }
@@ -92,112 +114,128 @@ namespace alxnbl.OneNoteMdExporter
                     Console.ReadLine();
                 }
 
-                throw;
+                return 2;
             }
 
-            WelcomeScreen(opts);
-
-            IList<Notebook> notebookToProcess;
-
-            if (!opts.AllNotebooks)
+            try
             {
-                if (string.IsNullOrEmpty(opts.NotebookName))
+                WelcomeScreen(opts);
+
+                IList<Notebook> notebookToProcess;
+
+                if (!opts.AllNotebooks)
                 {
-                    // Request user to select notebooks to export
-                    notebookToProcess = NotebookSelectionForm();
-                }
-                else
-                {
-                    // Notebook name provided in args
-                    notebookToProcess = GetNotebookFromName(opts.NotebookName);
-                }
-            }
-            else
-            {
-                // if all-notebooks specified get all notebooks.
-                notebookToProcess = OneNoteApp.Instance.GetNotebooks();
-            }
-
-            if (notebookToProcess.Count == 0)
-            {
-                Thread.Sleep(3000);
-                return;
-            }
-
-            ExportFormat exportFormat = ExportFormatSelectionForm(opts.ExportFormat);
-
-            if (exportFormat == ExportFormat.Undefined)
-            {
-                Thread.Sleep(3000);
-                return;
-            }
-
-            if (!opts.NoInput)
-                UpdateSettingsForm();
-
-            var exportService = ExportServiceFactory.GetExportService(exportFormat);
-
-            foreach (Notebook notebook in notebookToProcess)
-            {
-                Log.Information("\n***************************************");
-                Log.Information(Localizer.GetString("StartExportingNotebook"), notebook.Title);
-                Log.Information("***************************************");
-
-                var result = exportService.ExportNotebook(notebook, opts.SectionName, opts.PageName);
-
-
-                if (!string.IsNullOrEmpty(result.NoteBookExportErrorMessage))
-                {
-                    // Unable to finalize notebook export
-
-                    // Highlight error message
-                    Console.BackgroundColor = ConsoleColor.DarkMagenta;
-                    Log.Error(result.NoteBookExportErrorMessage);
-                    Console.BackgroundColor = ConsoleColor.Black;
-
-                    if (!opts.NoInput)
+                    if (string.IsNullOrEmpty(opts.NotebookName))
                     {
-                        Log.Information(Localizer.GetString("PressEnter"));
-                        Console.ReadLine();
+                        // Request user to select notebooks to export
+                        notebookToProcess = NotebookSelectionForm();
                     }
-                }
-                else if (result.PagesOnError > 0)
-                {
-                    Log.Information("");
-                    // Highlight error message
-                    Console.BackgroundColor = ConsoleColor.DarkMagenta;
-                    Log.Warning(string.Format(Localizer.GetString("ExportEndedWithErrors"), Path.GetFullPath(notebook.ExportFolder), result.PagesOnError, loggerFilename));
-                    Console.BackgroundColor = ConsoleColor.Black;
-                    Log.Information("");
-
-                    if (!opts.NoInput)
+                    else
                     {
-                        Log.Information(Localizer.GetString("PressEnter"));
-                        Console.ReadLine();
+                        // Notebook name provided in args
+                        notebookToProcess = GetNotebookFromName(opts.NotebookName);
                     }
                 }
                 else
                 {
-                    Log.Information("");
-                    Log.Information(Localizer.GetString("ExportSuccessful"), Path.GetFullPath(notebook.ExportFolder));
-                    Log.Information("");
+                    // if all-notebooks specified get all notebooks.
+                    notebookToProcess = OneNoteApp.Instance.GetNotebooks();
                 }
+
+                if (notebookToProcess.Count == 0)
+                {
+                    if (!opts.NoInput)
+                        Thread.Sleep(3000);
+                    return 2;
+                }
+
+                ExportFormat exportFormat = ExportFormatSelectionForm(opts.ExportFormat);
+
+                if (exportFormat == ExportFormat.Undefined)
+                {
+                    if (!opts.NoInput)
+                        Thread.Sleep(3000);
+                    return 1;
+                }
+
+                if (!opts.NoInput)
+                {
+                    UpdateSettingsForm();
+                    ApplyCliOverrides(opts);
+                }
+
+                var exportService = ExportServiceFactory.GetExportService(exportFormat);
+                bool anyNotebookFatalError = false;
+                int totalPagesOnError = 0;
+
+                foreach (Notebook notebook in notebookToProcess)
+                {
+                    Log.Information("\n***************************************");
+                    Log.Information(Localizer.GetString("StartExportingNotebook"), notebook.Title);
+                    Log.Information("***************************************");
+
+                    var result = exportService.ExportNotebook(notebook, opts.SectionName, opts.PageName);
+                    totalPagesOnError += result.PagesOnError;
+
+                    if (!string.IsNullOrEmpty(result.NoteBookExportErrorMessage))
+                    {
+                        anyNotebookFatalError = true;
+                        Console.BackgroundColor = ConsoleColor.DarkMagenta;
+                        Log.Error(result.NoteBookExportErrorMessage);
+                        Console.BackgroundColor = ConsoleColor.Black;
+
+                        if (!opts.NoInput)
+                        {
+                            Log.Information(Localizer.GetString("PressEnter"));
+                            Console.ReadLine();
+                        }
+                    }
+                    else if (result.PagesOnError > 0)
+                    {
+                        Log.Information("");
+                        Console.BackgroundColor = ConsoleColor.DarkMagenta;
+                        Log.Warning(string.Format(Localizer.GetString("ExportEndedWithErrors"), Path.GetFullPath(notebook.ExportFolder), result.PagesOnError, loggerFilename));
+                        Console.BackgroundColor = ConsoleColor.Black;
+                        Log.Information("");
+
+                        if (!opts.NoInput)
+                        {
+                            Log.Information(Localizer.GetString("PressEnter"));
+                            Console.ReadLine();
+                        }
+                    }
+                    else
+                    {
+                        Log.Information("");
+                        Log.Information(Localizer.GetString("ExportSuccessful"), Path.GetFullPath(notebook.ExportFolder));
+                        Log.Information("");
+                    }
+                }
+
+                if (!opts.NoInput)
+                {
+                    if (notebookToProcess.Count == 1 && !string.IsNullOrEmpty(notebookToProcess.First().ExportFolder))
+                        Process.Start("explorer.exe", Path.GetFullPath(notebookToProcess.First().ExportFolder) + Path.DirectorySeparatorChar);
+
+                    Log.Information(Localizer.GetString("EndOfExport"));
+                    Console.ReadLine();
+                }
+
+                if (anyNotebookFatalError)
+                    return 2;
+                if (totalPagesOnError > 0 && !opts.IgnoreErrors)
+                    return 3;
+                return 0;
             }
-
-            if (!AppSettings.Debug && !AppSettings.KeepOneNoteTempFiles)
+            finally
             {
-                TemporaryNotebook.CleanUp();
-            }
+                if (!AppSettings.Debug && !AppSettings.KeepOneNoteTempFiles)
+                {
+                    TemporaryNotebook.CleanUp();
+                }
 
-            OneNoteApp.CleanUp();
-
-            if (!opts.NoInput)
-            {
-                if (notebookToProcess.Count == 1)
-                    Process.Start("explorer.exe", Path.GetFullPath(notebookToProcess.First().ExportFolder) + Path.DirectorySeparatorChar);
-
-                Log.Information(Localizer.GetString("EndOfExport"));
-                Console.ReadLine();
+                OneNoteApp.CleanUp();
+                Log.CloseAndFlush();
             }
         }
 
@@ -211,9 +249,10 @@ namespace alxnbl.OneNoteMdExporter
             {
                 var process = new Process();
                 process.StartInfo.FileName = "notepad.exe";
-                process.StartInfo.Arguments = Path.GetFullPath("appSettings.json");
+                process.StartInfo.Arguments = $"\"{Path.GetFullPath(AppSettings.ResolveAppSettingsPath())}\"";
                 process.Start();
                 process.WaitForExit();
+                AppSettings.LoadAppSettings();
             }
         }
 

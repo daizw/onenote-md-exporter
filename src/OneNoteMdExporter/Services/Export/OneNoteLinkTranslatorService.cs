@@ -10,12 +10,23 @@ using System.Threading.Tasks;
 
 namespace alxnbl.OneNoteMdExporter.Services.Export
 {
-    internal class OneNoteLinkTranslatorService
+    public class OneNoteLinkTranslatorService
     {
 
         // Dictionary to store page and section mappings
-        public static readonly Dictionary<string, OneNoteLinkMetadata> PageMetadata = new();
+        public static readonly Dictionary<string, OneNoteLinkMetadata> PageMetadata = new(StringComparer.OrdinalIgnoreCase);
         //private static readonly Dictionary<string, OneNoteLinkMetadata> SectionMetadata = new();
+
+        public static void Reset() => PageMetadata.Clear();
+
+        public static string ExtractProgrammaticPageId(string oneNoteHyperlink)
+        {
+            if (string.IsNullOrEmpty(oneNoteHyperlink))
+                return null;
+
+            var match = Regex.Match(oneNoteHyperlink, @"page-id=\{([^}]+)\}", RegexOptions.IgnoreCase);
+            return match.Success ? match.Groups[1].Value : null;
+        }
 
         /// <summary>
         /// Register a page mapping for link conversion; the key is the programmatic ID generated from OneNote
@@ -26,6 +37,9 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// <param name="title">Page title</param>
         public void RegisterPageMapping(string nodeId, string pageId, string programmaticId, string exportPath, string title)
         {
+            if (string.IsNullOrWhiteSpace(programmaticId))
+                return;
+
             PageMetadata[programmaticId] = new OneNoteLinkMetadata
             {
                 NodeId = nodeId,
@@ -58,14 +72,14 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
 
         public void initializePage(Page page, string pagePath)
         {
-            string pageProgrammaticId = null;
+            string pageProgrammaticId = page.ProgrammaticId;
             try
             {
-                OneNoteApp.Instance.GetHyperlinkToObject(page.OneNoteId, null, out string pageLink);
-                var pageIdMatch = Regex.Match(pageLink, @"page-id=\{([^}]+)\}", RegexOptions.IgnoreCase);
-                if (pageIdMatch.Success)
+                if (string.IsNullOrEmpty(pageProgrammaticId))
                 {
-                    pageProgrammaticId = pageIdMatch.Groups[1].Value;
+                    OneNoteApp.Instance.GetHyperlinkToObject(page.OneNoteId, null, out string pageLink);
+                    pageProgrammaticId = ExtractProgrammaticPageId(pageLink);
+                    page.ProgrammaticId = pageProgrammaticId;
                 }
 
                 RegisterPageMapping(page.Id, page.OneNoteId, pageProgrammaticId, pagePath, page.Title);
@@ -82,56 +96,135 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         /// <param name="pageTxt">Markdown content</param>
         /// <returns>Updated markdown content with converted links</returns>
         public string ConvertOneNoteLinks(string pageTxt, Func<string, string, string, string> getWikilink)
+            => ConvertOneNoteLinks(pageTxt, (linkText, mdFilePath, pageId, _) => getWikilink(linkText, mdFilePath, pageId));
+
+        public string ConvertOneNoteLinks(string pageTxt, Func<string, string, string, bool, string> getWikilink)
         {
-            if (AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.KeepOriginal)
+            if (string.IsNullOrEmpty(pageTxt) || AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.KeepOriginal)
             {
                 return pageTxt;
             }
 
-            // Match markdown links with onenote:// URLs
-            const string regexPattern = @"\[(?<text>[^\]]+)\]\(onenote:(?<url>[^\)]+)\)";
+            // Parse [text](onenote:url) with balanced [...] and (...) so brackets in titles or parentheses in OneNote paths never truncate the URL.
+            var sb = new StringBuilder(pageTxt.Length);
+            int cursor = 0;
 
-            return Regex.Replace(pageTxt, regexPattern, match =>
+            while (cursor < pageTxt.Length)
             {
-                var linkText = match.Groups["text"].Value;
-                var onenoteUrl = match.Groups["url"].Value;
+                int marker = pageTxt.IndexOf("](onenote:", cursor, StringComparison.OrdinalIgnoreCase);
+                if (marker < 0)
+                {
+                    sb.Append(pageTxt, cursor, pageTxt.Length - cursor);
+                    break;
+                }
+
+                // Walk backwards from ']' at marker to find the matching opening '[' on the same line/span.
+                int openBracket = FindMatchingOpenBracket(pageTxt, marker, cursor);
+                if (openBracket < 0 || (openBracket > 0 && pageTxt[openBracket - 1] == '!'))
+                {
+                    sb.Append(pageTxt, cursor, marker + 2 - cursor);
+                    cursor = marker + 2;
+                    continue;
+                }
+
+                // Walk forwards from '(' at marker + 1 to find the matching closing ')'.
+                int urlStart = marker + 2; // points to 'o' in "onenote:..."
+                int closeParen = FindMatchingCloseParen(pageTxt, marker + 1);
+                if (closeParen < 0)
+                {
+                    sb.Append(pageTxt, cursor, marker + 2 - cursor);
+                    cursor = marker + 2;
+                    continue;
+                }
+
+                sb.Append(pageTxt, cursor, openBracket - cursor);
+
+                var linkText = pageTxt.Substring(openBracket + 1, marker - openBracket - 1);
+                var onenoteUrl = pageTxt.Substring(urlStart + "onenote:".Length, closeParen - (urlStart + "onenote:".Length));
 
                 if (AppSettings.OneNoteLinksHandling == OneNoteLinksHandlingEnum.Remove)
                 {
-                    return linkText;
+                    sb.Append(linkText);
                 }
-
-                // Try to replace OneNote Page link
-
-                // Extract page-id from URL
-                const string pageIdPattern = @"page-id=\{([^}]+)\}";
-                var pageIdMatch = Regex.Match(onenoteUrl, pageIdPattern, RegexOptions.IgnoreCase);
-                if (pageIdMatch.Success)
+                else
                 {
-                    var programmaticId = pageIdMatch.Groups[1].Value;
-                    if (PageMetadata.TryGetValue(programmaticId, out var pageMetadata))
+                    var programmaticId = ExtractProgrammaticPageId(onenoteUrl);
+                    if (!string.IsNullOrEmpty(programmaticId) && PageMetadata.TryGetValue(programmaticId, out var pageMetadata))
                     {
                         Log.Debug($"ConvertOneNoteLinks - Found page: {pageMetadata.MdFilePath}, pageId: {programmaticId}");
-
-                        // Normalize path to use forward slashes
-                        return getWikilink(linkText, pageMetadata.MdFilePath, pageMetadata.NodeId);
+                        bool inPipeTable = IsOnPipeTableRow(pageTxt, openBracket);
+                        sb.Append(getWikilink(linkText, pageMetadata.MdFilePath, pageMetadata.NodeId, inPipeTable));
                     }
                     else
                     {
-                        Log.Debug($"ConvertOneNoteLinks - No link found for pageId: {programmaticId}");
+                        Log.Warning($"Unresolved OneNote link '{linkText}' (cross-notebook or section link flattened to text).");
+                        sb.Append(linkText);
                     }
                 }
 
-                // Try to replace OneNote Section link
+                cursor = closeParen + 1;
+            }
 
-                Log.Debug($"ConvertOneNoteLinks - Link {linkText} removed : {onenoteUrl}");
-                // Link to a section, section group, or any other onenote unsupported link => return link text only
+            return sb.ToString();
+        }
 
-                return linkText;
+        private static bool IsOnPipeTableRow(string s, int pos)
+        {
+            int lineStart = pos > 0 ? s.LastIndexOf('\n', pos - 1) + 1 : 0;
+            for (int i = lineStart; i < pos; i++)
+            {
+                if (s[i] == ' ' || s[i] == '\t')
+                    continue;
+                return s[i] == '|';
+            }
+            return false;
+        }
 
+        private static int FindMatchingOpenBracket(string s, int closeBracketPos, int minPos)
+        {
+            int depth = 1;
+            for (int i = closeBracketPos - 1; i >= minPos; i--)
+            {
+                char c = s[i];
+                if (c == '\n' || c == '\r')
+                    return -1;
+                if (i > minPos && s[i - 1] == '\\')
+                    continue;
+                if (c == ']')
+                    depth++;
+                else if (c == '[')
+                {
+                    depth--;
+                    if (depth == 0)
+                        return i;
+                }
+            }
+            return -1;
+        }
 
-            });
-
+        private static int FindMatchingCloseParen(string s, int openParenPos)
+        {
+            int depth = 1;
+            for (int i = openParenPos + 1; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (c == '\n' || c == '\r')
+                    return -1;
+                if (c == '\\' && i + 1 < s.Length)
+                {
+                    i++;
+                    continue;
+                }
+                if (c == '(')
+                    depth++;
+                else if (c == ')')
+                {
+                    depth--;
+                    if (depth == 0)
+                        return i;
+                }
+            }
+            return -1;
         }
     }
 }

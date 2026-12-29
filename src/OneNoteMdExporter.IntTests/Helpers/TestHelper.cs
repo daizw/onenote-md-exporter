@@ -24,15 +24,17 @@ namespace alxnbl.OneNoteMdExporter.IntTests.Helpers
 
             using (Process exeProcess = Process.Start(startInfo))
             {
+                var stdOutTask = exeProcess.StandardOutput.ReadToEndAsync();
+                var stdErrTask = exeProcess.StandardError.ReadToEndAsync();
                 exeProcess.WaitForExit();
 
                 if (exeProcess.ExitCode != 0)
                 {
-                    output = exeProcess.StandardError.ReadToEnd();
+                    output = stdErrTask.GetAwaiter().GetResult();
                 }
                 else
                 {
-                    output = exeProcess.StandardOutput.ReadToEnd();
+                    output = stdOutTask.GetAwaiter().GetResult();
                 }
 
                 string exportResult = format == "1" ? TestHelper.GetMdExportResult(notebook, section, page) : "";

@@ -33,13 +33,15 @@ namespace alxnbl.OneNoteMdExporter.Models
             } 
         }
         public string TitleWithNoInvalidChars(int maxLength)
-            => Title.RemoveInvalidFileNameChars().TrimEnd().Left(maxLength); // TrimEnd -> Fix https://github.com/alxnbl/onenote-md-exporter/issues/93
+            => Title.SanitizeFileNameSegment(maxLength, "Untitled");
 
         public IList<Attachement> Attachements { get; set; } = [];
         public IList<Attachement> ImageAttachements { get => Attachements.Where(a => a.Type == AttachementType.Image).ToList(); }
         public IList<Attachement> FileAttachements { get => Attachements.Where(a => a.Type == AttachementType.File).ToList(); }
 
-        public string Author { get; internal set; }
+        public string Author { get; set; }
+        public string LastModifiedBy { get; set; }
+        public string ProgrammaticId { get; set; }
 
         /// <summary>
         /// Override page md file path in case of multiple page with the same name

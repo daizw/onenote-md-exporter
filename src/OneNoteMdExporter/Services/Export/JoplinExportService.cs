@@ -82,11 +82,15 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 if (!section.IsSectionGroup)
                 {
                     // Get pages list and collect metadata
-                    var pages = OneNoteApp.Instance.FillSectionPages(section).Where(p => string.IsNullOrEmpty(pageNameFilter) || p.Title == pageNameFilter).ToList();
+                    var sectionPages = OneNoteApp.Instance.FillSectionPages(section);
+                    EnsureSectionPagesUniqueness(section);
+                    var pages = sectionPages.Where(p => string.IsNullOrEmpty(pageNameFilter) || p.Title == pageNameFilter).ToList();
                     allPages.AddRange(pages);
                     allNodes.AddRange(pages);
                 }
             }
+
+            RegisterPagesForLinkTranslation(sections.Where(s => !s.IsSectionGroup).SelectMany(s => s.Childs.OfType<Page>()));
 
             // Phase 2: Export content and convert to markdown
             Log.Information("\n" + Localizer.GetString("NotebookProcessingStartingPhase2"));
@@ -229,7 +233,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
                 data["latitude"] = "0.00000000";
                 data["longitude"] = "0.00000000";
                 data["altitude"] = "0.0000";
-                data["author"] = "";
+                data["author"] = page2.Author ?? "";
                 data["source_url"] = "";
                 data["is_todo"] = "0";
                 data["todo_due"] = "0";
@@ -285,7 +289,7 @@ namespace alxnbl.OneNoteMdExporter.Services.Export
         }
 
 
-        protected override string GetPageWikilink(string linkText, string mdFilePath, string pageId)
+        protected override string GetPageWikilink(Page sourcePage, string linkText, string mdFilePath, string pageId, bool inPipeTable = false)
         {
                 return $"[{linkText}](:/{pageId})";
         }

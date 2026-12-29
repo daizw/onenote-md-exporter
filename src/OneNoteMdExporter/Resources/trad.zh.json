@@ -26,5 +26,13 @@
   "YesAnswer": "yes",
   "FoundXSections": "--> 找到 {0} 个章节\n",
   "FoundXSectionsAndSecGrp": "--> 在章节组中找到 {0} 个章节\n",
-  "Page": "页面"
+  "Page": "页面",
+  "Section": "分区",
+  "ErrorDuringPageProcessingIsOneNoteRunning": "处理页面 {0} [{1}] 时出错，页面已忽略。页面可能损坏或 OneNote 未运行。错误信息：{2}",
+  "ErrorDuringPageProcessingRetryInProgress": "处理页面 {0} [{1}] 时无法与 OneNote 通信，等待 {3} 秒后重试。",
+  "SuccessPageExportAfterRetry": "重试一次后页面导出成功。",
+  "ExportEndedWithErrors": "--> 警告：笔记本导出结束，共有 {1} 个页面出错。\n详情请查看日志文件 '{2}'。\n导出路径：'{0}'",
+  "ErrorPreventToCommunicateWithOneNote": "与 OneNote 通信时发生错误。您的 Office 安装可能损坏，请确认桌面版 OneNote 已启动。",
+  "NotebookProcessingStartingPhase1": "*** 阶段 1：正在构建笔记本目录树并收集元数据... ***",
+  "NotebookProcessingStartingPhase2": "*** 阶段 2：正在导出内容并转换为 Markdown... ***"
 }

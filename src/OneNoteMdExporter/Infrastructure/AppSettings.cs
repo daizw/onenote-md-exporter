@@ -1,5 +1,7 @@
 ﻿using alxnbl.OneNoteMdExporter.Models;
 using Microsoft.Extensions.Configuration;
+using System;
+using System.IO;
 
 namespace alxnbl.OneNoteMdExporter.Infrastructure
 {
@@ -13,7 +15,12 @@ namespace alxnbl.OneNoteMdExporter.Infrastructure
         /// <summary>
         /// Maximum number of characters of a page title. Among this limit, title is contracted.
         /// </summary>
-        public static int PageTitleMaxLength { get; set; } = 50;
+        public static int PageTitleMaxLength { get; set; } = 200;
+
+        /// <summary>
+        /// Optional custom output root folder (--output / -o). When empty, uses Localizer "ExportFolder".
+        /// </summary>
+        public static string OutputFolder { get; set; } = "";
 
         /// <summary>
         /// Add at the beginning of each page a YAML header that include Page metadata (cf https://assemble.io/docs/YAML-front-matter.html)
@@ -143,11 +150,20 @@ namespace alxnbl.OneNoteMdExporter.Infrastructure
         /// </summary>
         public static bool Debug { get; set; } = false;
 
+        public static string ResolveAppSettingsPath()
+        {
+            var cwdPath = Path.Combine(Directory.GetCurrentDirectory(), "appSettings.json");
+            if (File.Exists(cwdPath))
+                return cwdPath;
+
+            return Path.Combine(AppContext.BaseDirectory, "appSettings.json");
+        }
 
         public static void LoadAppSettings()
         {
+            var configPath = ResolveAppSettingsPath();
             new ConfigurationBuilder()
-                .AddJsonFile("appSettings.json")
+                .AddJsonFile(configPath, optional: true, reloadOnChange: false)
                 .Build()
                 .Get<AppSettings>();
         }

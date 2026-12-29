@@ -14,6 +14,7 @@ namespace alxnbl.OneNoteMdExporter.IntTests
         }
 
         [Test]
+        [Explicit("Requires TestBloc.onepkg opened in interactive desktop OneNote")]
         public override void Image_SimpleImage()
         {
             var res = TestHelper.RunExporter("2", "TestBloc", "Image", "Simple image");

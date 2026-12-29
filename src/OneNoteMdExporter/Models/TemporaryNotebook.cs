@@ -1,9 +1,9 @@
 ﻿using alxnbl.OneNoteMdExporter.Infrastructure;
 using Microsoft.Office.Interop.OneNote;
-using Microsoft.VisualBasic.FileIO;
 using Serilog;
 using System;
 using System.IO;
+using System.Threading;
 using System.Xml.Linq;
 
 namespace alxnbl.OneNoteMdExporter.Models
@@ -24,6 +24,15 @@ namespace alxnbl.OneNoteMdExporter.Models
         private static string SectionOneNoteId { get; set; }
 
         /// <summary>
+        /// Reset cached COM object IDs after OneNote COM server restarts (0x800706BA).
+        /// </summary>
+        public static void ResetSessionState()
+        {
+            OneNoteId = null;
+            SectionOneNoteId = null;
+        }
+
+        /// <summary>
         /// Create page clone at temporary notebook
         /// Reference - https://github.com/idvorkin/onom/blob/master/OneNoteObjectModel/OneNoteApplication.cs#L160
         /// </summary>
@@ -37,7 +46,8 @@ namespace alxnbl.OneNoteMdExporter.Models
 
             if (OneNoteId == null)
             {
-                OneNotePath = Path.GetFullPath(@$"{Localizer.GetString("ExportFolder")}\{Title}");
+                OneNotePath = Path.Combine(Path.GetTempPath(), "OneNoteMdExporter", Title);
+                Directory.CreateDirectory(OneNotePath);
 
                 // Create Temporary notebook if not exists and open at OneNote
                 oneNoteApp.OpenHierarchy(OneNotePath, null, out string tempNotebookId, CreateFileType.cftNotebook);
@@ -74,16 +84,63 @@ namespace alxnbl.OneNoteMdExporter.Models
         }
 
         /// <summary>
-        /// Close temporary notebook and move its folder to Recycle Bin
+        /// Delete a temporary cloned page right after Publish(pfWord) completes so the scratch
+        /// .one section does not bloat across thousands of pages.
+        /// </summary>
+        public static void DeleteClonedPage(string tempPageId)
+        {
+            if (string.IsNullOrEmpty(tempPageId) || AppSettings.Debug || AppSettings.KeepOneNoteTempFiles)
+                return;
+
+            try
+            {
+                OneNoteApp.Instance?.DeleteHierarchy(tempPageId, DateTime.MinValue, true);
+            }
+            catch (Exception ex)
+            {
+                Log.Debug($"Failed to delete temporary cloned page {tempPageId}: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Close temporary notebook and delete its scratch folder without UI dialogs.
         /// </summary>
         public static void CleanUp()
         {
             if (OneNoteId != null)
             {
-                OneNoteApp.Instance.CloseNotebook(OneNoteId, true);
-                FileSystem.DeleteDirectory(OneNotePath, UIOption.OnlyErrorDialogs, RecycleOption.DeletePermanently);
-                
+                try
+                {
+                    OneNoteApp.Instance?.CloseNotebook(OneNoteId, true);
+                }
+                catch (Exception ex)
+                {
+                    Log.Debug($"Failed to close temporary notebook {OneNoteId}: {ex.Message}");
+                }
+
                 OneNoteId = null;
+                SectionOneNoteId = null;
+            }
+
+            if (!string.IsNullOrEmpty(OneNotePath) && Directory.Exists(OneNotePath))
+            {
+                for (int attempt = 1; attempt <= 3; attempt++)
+                {
+                    try
+                    {
+                        Directory.Delete(OneNotePath, recursive: true);
+                        break;
+                    }
+                    catch (Exception ex) when (attempt < 3)
+                    {
+                        Log.Debug($"Retry {attempt} deleting temporary notebook folder '{OneNotePath}': {ex.Message}");
+                        Thread.Sleep(250);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Could not delete temporary notebook folder '{OneNotePath}': {ex.Message}");
+                    }
+                }
             }
         }
     }

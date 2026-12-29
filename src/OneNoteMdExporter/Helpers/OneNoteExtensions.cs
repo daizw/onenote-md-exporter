@@ -3,6 +3,7 @@ using alxnbl.OneNoteMdExporter.Models;
 using Microsoft.Office.Interop.OneNote;
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Xml.Linq;
 using System.Text.RegularExpressions;
@@ -37,9 +38,9 @@ namespace alxnbl.OneNoteMdExporter.Helpers
         public static DateTime GetDate(this XElement element, string attributeName)
         {
             DateTime dt;
-            if (DateTime.TryParse(element.Attribute(attributeName)?.Value, out var datetimeRes))
+            if (DateTime.TryParse(element.Attribute(attributeName)?.Value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var datetimeRes))
                 dt = datetimeRes;
-            else dt = DateTime.Now;
+            else dt = DateTime.UtcNow;
             return dt;
         }
 
@@ -83,15 +84,15 @@ namespace alxnbl.OneNoteMdExporter.Helpers
         {
             var pageId = element.Attribute("ID")?.Value;
 
-            _ = DateTime.TryParse(element.Attribute("dateTime").Value, out var creationDate);
-            _ = DateTime.TryParse(element.Attribute("lastModifiedTime").Value, out var lastModificationDate);
-            _ = int.TryParse(element.Attribute("pageLevel").Value, out var pageLevel);
+            _ = DateTime.TryParse(element.Attribute("dateTime")?.Value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var creationDate);
+            _ = DateTime.TryParse(element.Attribute("lastModifiedTime")?.Value, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var lastModificationDate);
+            if (!int.TryParse(element.Attribute("pageLevel")?.Value, out var pageLevel) || pageLevel < 1)
+                pageLevel = 1;
 
-            var title = element.Attribute("name").Value;
+            var rawTitle = element.Attribute("name")?.Value ?? string.Empty;
 
             // Limit title max size, especially for notes with no title where the 1st paragraph is returned as a title
-            if (title.Length > AppSettings.PageTitleMaxLength)
-                title = new string(title.Take(AppSettings.PageTitleMaxLength).ToArray()) + "...";
+            var title = rawTitle.NormalizeTitle(AppSettings.PageTitleMaxLength);
 
             var page = new Page(parentSection)
             {
@@ -101,23 +102,6 @@ namespace alxnbl.OneNoteMdExporter.Helpers
                 CreationDate = creationDate,
                 LastModificationDate = lastModificationDate
             };
-
-            // Register page mapping with programmatic ID
-            try
-            {
-                OneNoteApp.Instance.GetHyperlinkToObject(page.OneNoteId, null, out string pageLink);
-                var pageIdMatch = Regex.Match(pageLink, @"page-id=\{([^}]+)\}", RegexOptions.IgnoreCase);
-                if (pageIdMatch.Success)
-                {
-                    var oneNoteLinkTranslatorService = new OneNoteLinkTranslatorService();
-                    var programmaticId = pageIdMatch.Groups[1].Value;
-                    oneNoteLinkTranslatorService.RegisterPageMapping(page.Id, page.OneNoteId, programmaticId, page.GetPageFileAbsolutePath(AppSettings.MdMaxFileLength), page.Title);
-                }
-            }
-            catch (Exception ex)
-            {
-                Log.Warning($"Failed to generate programmatic ID for page {page.Title}: {ex.Message}");
-            }
 
             return page;
         }
@@ -180,7 +164,16 @@ namespace alxnbl.OneNoteMdExporter.Helpers
                 .Where(e => e.Attribute("isRecycleBin") == null && e.Attribute("isDeletedPages") == null);
 
             var childPages = xmlPages.Select(xmlP => xmlP.GetPage(section)).ToList();
+            AttachPagesToSection(section, childPages);
+            return childPages;
+        }
 
+        /// <summary>
+        /// Pure hierarchy builder (COM-free): assigns PageSectionOrder and parent-subpage links
+        /// while tolerating orphan indented pages and resetting L2 cursor when a new L1 page starts.
+        /// </summary>
+        public static void AttachPagesToSection(Section section, IList<Page> childPages)
+        {
             Page pageL1Cursor = null;
             Page pageL2Cursor = null;
 
@@ -190,24 +183,26 @@ namespace alxnbl.OneNoteMdExporter.Helpers
                 position++;
                 page.PageSectionOrder = position;
 
-                if (page.PageLevel == 1)
+                if (page.PageLevel <= 1)
                 {
                     pageL1Cursor = page;
+                    pageL2Cursor = null;
                 }
                 else if (page.PageLevel == 2)
                 {
                     pageL2Cursor = page;
-                    page.SetParentPage(pageL1Cursor);
+                    if (pageL1Cursor != null)
+                        page.SetParentPage(pageL1Cursor);
                 }
-                else if (page.PageLevel == 3)
+                else
                 {
-                    page.SetParentPage(pageL2Cursor ?? pageL1Cursor); // If page level 3 under a page level 1
+                    var parent = pageL2Cursor ?? pageL1Cursor;
+                    if (parent != null)
+                        page.SetParentPage(parent);
                 }
 
                 section.Childs.Add(page);
             }
-
-            return childPages;
         }
     }
 }

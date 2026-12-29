@@ -13,21 +13,22 @@ namespace alxnbl.OneNoteMdExporter.IntTests
         }
 
         [Test]
+        [Explicit("Requires TestBloc.onepkg opened in interactive desktop OneNote")]
         public override void Image_SimpleImage()
         {
             var res = TestHelper.RunExporter("1", "TestBloc", "Image", "Simple image");
 
 
             // http://regexstorm.net/tester
-            string regexImgAttributes = "!\\[.*\\]\\((?<path>\\.\\./_resources/)(?<filename>.*)\\)";
+            string regexImgAttributes = "!\\[.*\\]\\((?<path>\\.\\./_?resources/)(?<filename>.*)\\)";
 
             MatchCollection matchs = Regex.Matches(res.exportResult, regexImgAttributes, RegexOptions.IgnoreCase);
 
             var folderPath = matchs[0].Groups["path"].Value;
             var fileName = matchs[0].Groups["filename"].Value;
 
-            Assert.Equals("../_resources/", folderPath);
-            Assert.That(File.Exists(Path.Combine("TestBloc", "Image", folderPath + fileName)));
+            Assert.That(folderPath, Is.EqualTo("../resources/").Or.EqualTo("../_resources/"));
+            Assert.That(File.Exists(Path.Combine("TestBloc", "Image", folderPath + fileName)), Is.True);
         }
     }
 }
