@@ -7,6 +7,9 @@ correctness fixes (§5) and a note on math/equation export (§6):
 Version 1.7.1 also fixes cloning unread shared-notebook pages into the local
 temporary export notebook (see §7).
 
+Version 1.7.2 hardens unattended team-notebook exports across stability, conversion fidelity,
+incremental consistency, and Phase-1 COM throughput (see §8).
+
 1. **Incremental export** (`--incremental`) — skip pages unchanged in OneNote since the
    last run, and resume an interrupted export instead of restarting from scratch.
 2. **Cleaner image references** — stop emitting the opaque cache GUID as image alt text.
@@ -312,6 +315,27 @@ schema and command-line behaviour unchanged.
 Validation on Windows reproduced the original failure, successfully exported
 the same nonempty page after the fix, verified the original page remained
 unread, and verified a second incremental run skipped the unchanged page.
+
+---
+
+## 8. Team-notebook reliability, fidelity & incremental sync hardening (v1.7.2)
+
+1. **Unattended stability & CLI exit codes (`Program.cs`, `AppSettings.cs`, `Localizer.cs`, `TemporaryNotebook.cs`, `ConverterService.cs`)**
+   - Added `-o` / `--output` custom output root option; resolved `appSettings.json`, `Resources/trad.*.json` (cached in memory), and `pandoc/pandoc.exe` via `AppContext.BaseDirectory` so scheduled runs work from any working directory.
+   - Structured process exit codes: `0` success (or page errors with `--ignore-errors`), `1` invalid CLI arguments/format, `2` OneNote communication or missing-notebook error, `3` one or more page export errors.
+   - Drained Pandoc `stdout`/`stderr` asynchronously with a 300s timeout to prevent OS pipe deadlocks on warning-heavy pages.
+   - Moved the temporary scratch notebook under `%TEMP%\OneNoteMdExporter`, replaced modal `UIOption.OnlyErrorDialogs` directory deletion with non-UI retry cleanup, deleted each cloned scratch page immediately after `Publish(pfWord)`, and cached per-notebook `0x80042031` sensitivity-label fallback.
+
+2. **Incremental state consistency & O(1) link-ID reuse (`IncrementalManifest.cs`, `ExportServiceBase.cs`, `MdExportService.cs`, `OneNoteExtensions.cs`)**
+   - Moved duplicate-title disambiguation (`EnsureSectionPagesUniqueness`) into Phase 1 in deterministic section order before `CanSkipPage` or link registration runs.
+   - Strengthened `IncrementalManifest.CanSkip` with UTC timestamp normalization and relative `OutputPath` equality; automatically removes stale `.md` files after page renames/moves while keeping failed pages' prior records intact.
+   - Marked pages with missing images or unsynced cloud attachments as `incomplete_media` so the next `--incremental` run retries them automatically once OneNote finishes syncing.
+   - Cached OneNote `ProgrammaticId` in `IncrementalManifest` and removed redundant Phase-1/Phase-2 `GetHyperlinkToObject` COM IPC calls on unchanged pages.
+
+3. **High-fidelity Markdown, media & links (`ExportServiceBase.cs`, `ConverterService.cs`, `OneNoteLinkTranslatorService.cs`, `StringExtensions.cs`)**
+   - Shielded fenced code blocks (``` / `~~~`) during post-processing so `>` lines, blank lines, and literal HTML inside code blocks are never altered.
+   - Stopped swallowing image extraction exceptions as fake page success; extracted multiple `<img>` tags inside the same HTML `<td>`/`<th>` cell; converted `.emf`/`.wmf` metafiles to `.png`; content-addressed extracted images and attachments by SHA-256 hash to prevent duplicate resource bloat on incremental updates.
+   - Fixed greedy `<<attachment>>` matching when multiple attachments appear on one line, symmetric CJK/quoted `«span style='...'»` unescaping, 12h/24h/CJK OneNote header stripping, `\u00A0` word-gluing, `<one:OE>`-level indentation/tags, `<one:Outline>` separator placement before tables, subpage `pageL2Cursor` reset / orphan-subpage safety, balanced `[...]`/`(...)` OneNote link parsing (with `\|` escaping inside GFM pipe tables), and `section` / `author` / `lastModifiedBy` YAML front matter metadata.
 
 ## Verification
 
